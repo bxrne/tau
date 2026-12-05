@@ -28,4 +28,9 @@ jobs:
         with:
           shared-key: ci
           cache-on-failure: "true"
-      - run: cargo test --release
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+      - run: cargo nextest run --release
+
+  # No fuzz or dst jobs - they're removed

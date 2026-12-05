@@ -1,14 +1,18 @@
 # Tau
 
-## What it is
+## A bitemporal time-series database, embeddable in Python and Rust.
 
-A bitemporal time-series database written in Rust with Python as the primary interface. Zero runtime dependencies. Embeddable via `libtau` or Python via `tau`.
+Tau is a fast, embeddable bitemporal time-series database written in Rust with Python bindings. It supports perfect time travel, composable calculations, and zero runtime dependencies.
 
-The engine is a syscall-routing microkernel (`libtau`): embed it in a Rust process or use the Python `tau` module for direct access. Same engine either way.
+### Key Features
+- **Bitemporal**: Valid time + transaction time - query data as-of any point in time
+- **Composable**: API-based operations (no SQL parser) - `tau.Tau` in Python, `libtau` in Rust
+- **Embeddable**: Zero runtime deps - embed in any process
+- **Time Travel**: Query data as-of any transaction time
+- **Performance**: In-memory and disk-backed backends
+- **Type Safety**: Strong typing with `int`, `float`, `str`, `bool` lens types
 
-## Quick Start
-
-### Python
+### Quick Start
 
 ```bash
 uv pip install tau
@@ -23,10 +27,10 @@ kernel.create_database("sensors")
 kernel.create_lens("temp", "float")
 kernel.append("temp", 0, 3600, 18.5)
 
-# Point lookup
+# Point lookup - data at a specific time
 print(kernel.at("temp", 1800))
 
-# Range scan
+# Range scan - all data in a time window
 print(kernel.range("temp", 0, 3600))
 
 # Unknown lens raises TauError
@@ -54,6 +58,13 @@ cargo fmt --check
 cargo test -p libtau    # 138 tests pass
 cargo test -p pytau     # Python bindings tests
 ```
+
+## Verification
+
+Formal verification with Verus proves core temporal invariants:
+- Every interval has start < end
+- Non-overlapping intervals imply at most one covers any point
+- Canonical layer structure with consistent min/max bounds
 
 ## Docs
 
