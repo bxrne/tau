@@ -73,13 +73,12 @@
 //! for this backend's runs as it did for in-memory layers — see
 //! `storage/README.md`.
 
-use crate::crypto;
+use crate::crc32;
 use crate::model::{Layer, LayerId, Tau, Timestamp};
-use crate::services::store::codec::{Codec, DEFAULT_ZSTD_LEVEL};
+use crate::services::store::codec::Codec;
 use crate::services::store::layers::compact_layers;
 use crate::services::store::store::{Store, layers_get, scan_layers};
-use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -89,7 +88,6 @@ const RUN_MAGIC: &[u8] = b"TAUR";
 const RUN_VERSION: u8 = 1;
 const MANIFEST_MAGIC: &[u8] = b"TAUM";
 const MANIFEST_VERSION: u8 = 1;
-const FLAG_ENCRYPTED: u8 = 0x01;
 const HEADER_LEN: usize = 4 + 1 + 1 + 4; // magic + version + flags + crc32
 const MAX_AXES: usize = 64;
 /// Upper bound on a decoded string / bloom filter length, guarding against a
@@ -102,9 +100,7 @@ const MAX_PREALLOC: usize = 1 << 24;
 // ---------------------------------------------------------------------------
 
 fn checksum(data: &[u8]) -> u32 {
-    let mut hasher = crc32fast::Hasher::new();
-    hasher.update(data);
-    hasher.finalize()
+    crc32::crc32(data)
 }
 
 fn write_str<W: Write>(w: &mut W, s: &str) -> io::Result<()> {
@@ -371,8 +367,6 @@ fn bloom_insert_interval(
 fn write_run<V: Codec>(
     path: &Path,
     entries: &[RunEntry<V>],
-    key: Option<[u8; 32]>,
-    level: i32,
 ) -> io::Result<HashMap<String, LensRunStats>> {
     let mut body = Vec::new();
     body.extend_from_slice(&(entries.len() as u32).to_le_bytes());
@@ -393,13 +387,6 @@ fn write_run<V: Codec>(
         b.count += 1;
         b.intervals.push((s, en));
     }
-
-    let compressed = zstd::encode_all(body.as_slice(), level).map_err(io::Error::other)?;
-    let flags = if key.is_some() { FLAG_ENCRYPTED } else { 0 };
-    let body_bytes = match key {
-        Some(k) => crypto::encrypt(&k, &compressed)?,
-        None => compressed,
-    };
 
     let mut stats: HashMap<String, LensRunStats> = HashMap::default();
     let mut footer = Vec::new();
@@ -429,30 +416,23 @@ fn write_run<V: Codec>(
             },
         );
     }
-    let footer_bytes = match key {
-        Some(k) => crypto::encrypt(&k, &footer)?,
-        None => footer,
-    };
 
-    let header = write_header(RUN_MAGIC, RUN_VERSION, flags);
+    let header = write_header(RUN_MAGIC, RUN_VERSION, 0);
     atomic_write(
         path,
         &[
             &header,
-            &body_bytes,
-            &footer_bytes,
-            &(footer_bytes.len() as u32).to_le_bytes(),
+            &body,
+            &footer,
+            &(footer.len() as u32).to_le_bytes(),
         ],
     )?;
     Ok(stats)
 }
 
-fn read_run_footer(
-    path: &Path,
-    key: Option<[u8; 32]>,
-) -> io::Result<HashMap<String, LensRunStats>> {
+fn read_run_footer(path: &Path) -> io::Result<HashMap<String, LensRunStats>> {
     let mut f = File::open(path)?;
-    let flags = read_header(&mut f, RUN_MAGIC, RUN_VERSION)?;
+    let _flags = read_header(&mut f, RUN_MAGIC, RUN_VERSION)?;
     let file_len = f.metadata()?.len();
     if file_len < HEADER_LEN as u64 + 4 {
         return Err(io::Error::new(
@@ -471,18 +451,7 @@ fn read_run_footer(
     f.seek(SeekFrom::End(-4 - footer_len as i64))?;
     let mut footer_bytes = vec![0u8; footer_len as usize];
     f.read_exact(&mut footer_bytes)?;
-    let footer_plain = if flags & FLAG_ENCRYPTED != 0 {
-        let k = key.ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "run is encrypted but no key configured",
-            )
-        })?;
-        crypto::decrypt(&k, &footer_bytes)?
-    } else {
-        footer_bytes
-    };
-    parse_footer(&footer_plain)
+    parse_footer(&footer_bytes)
 }
 
 fn parse_footer(bytes: &[u8]) -> io::Result<HashMap<String, LensRunStats>> {
@@ -517,9 +486,9 @@ fn parse_footer(bytes: &[u8]) -> io::Result<HashMap<String, LensRunStats>> {
     Ok(out)
 }
 
-fn read_run_entries<V: Codec>(path: &Path, key: Option<[u8; 32]>) -> io::Result<Vec<RunEntry<V>>> {
+fn read_run_entries<V: Codec>(path: &Path) -> io::Result<Vec<RunEntry<V>>> {
     let mut f = File::open(path)?;
-    let flags = read_header(&mut f, RUN_MAGIC, RUN_VERSION)?;
+    let _flags = read_header(&mut f, RUN_MAGIC, RUN_VERSION)?;
     let file_len = f.metadata()?.len();
     f.seek(SeekFrom::End(-4))?;
     let footer_len = read_u32(&mut f)? as u64;
@@ -540,19 +509,7 @@ fn read_run_entries<V: Codec>(path: &Path, key: Option<[u8; 32]>) -> io::Result<
     f.seek(SeekFrom::Start(body_start))?;
     let mut body_bytes = vec![0u8; (body_end - body_start) as usize];
     f.read_exact(&mut body_bytes)?;
-    let compressed = if flags & FLAG_ENCRYPTED != 0 {
-        let k = key.ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "run is encrypted but no key configured",
-            )
-        })?;
-        crypto::decrypt(&k, &body_bytes)?
-    } else {
-        body_bytes
-    };
-    let decompressed = zstd::decode_all(compressed.as_slice())?;
-    let mut cur = Cursor::new(decompressed);
+    let mut cur = Cursor::new(body_bytes);
     let count = read_u32(&mut cur)? as usize;
     let mut out = Vec::with_capacity(count.min(1 << 16));
     for _ in 0..count {
@@ -580,7 +537,7 @@ struct ManifestData {
     layer_counts: Vec<(String, usize)>,
 }
 
-fn write_manifest(path: &Path, data: &ManifestData, key: Option<[u8; 32]>) -> io::Result<()> {
+fn write_manifest(path: &Path, data: &ManifestData) -> io::Result<()> {
     let mut body = Vec::new();
     body.extend_from_slice(&(data.schema.len() as u32).to_le_bytes());
     for s in &data.schema {
@@ -607,31 +564,15 @@ fn write_manifest(path: &Path, data: &ManifestData, key: Option<[u8; 32]>) -> io
     }
     body.extend_from_slice(&checksum(&body).to_le_bytes());
 
-    let flags = if key.is_some() { FLAG_ENCRYPTED } else { 0 };
-    let payload = match key {
-        Some(k) => crypto::encrypt(&k, &body)?,
-        None => body,
-    };
-    let header = write_header(MANIFEST_MAGIC, MANIFEST_VERSION, flags);
-    atomic_write(path, &[&header, &payload])
+    let header = write_header(MANIFEST_MAGIC, MANIFEST_VERSION, 0);
+    atomic_write(path, &[&header, &body])
 }
 
-fn read_manifest(path: &Path, key: Option<[u8; 32]>) -> io::Result<ManifestData> {
+fn read_manifest(path: &Path) -> io::Result<ManifestData> {
     let mut f = File::open(path)?;
-    let flags = read_header(&mut f, MANIFEST_MAGIC, MANIFEST_VERSION)?;
-    let mut payload = Vec::new();
-    f.read_to_end(&mut payload)?;
-    let body = if flags & FLAG_ENCRYPTED != 0 {
-        let k = key.ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "manifest is encrypted but no key configured",
-            )
-        })?;
-        crypto::decrypt(&k, &payload)?
-    } else {
-        payload
-    };
+    let _flags = read_header(&mut f, MANIFEST_MAGIC, MANIFEST_VERSION)?;
+    let mut body = Vec::new();
+    f.read_to_end(&mut body)?;
     if body.len() < 4 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -729,18 +670,8 @@ struct SstableInner<V> {
 /// On-disk SSTable + MVCC store. See the module docs for the format and design.
 pub struct Sstable<V> {
     base: PathBuf,
-    key: Option<[u8; 32]>,
-    compression_level: i32,
-    /// Per-lens layer-count threshold that triggers `consolidate_lens` (same
-    /// knob and semantics as `InMemory`/`Disk`'s `compact_threshold`).
     compact_threshold: usize,
-    /// Live run *file* count threshold that triggers `gc_runs` — a purely
-    /// space-driven optimisation, independent of `compact_threshold` and not
-    /// required for `consolidate_lens`'s correctness guarantee to hold.
     run_gc_threshold: usize,
-    /// Per-lens compaction threshold overrides.  `Some(n)` means this lens
-    /// compacts when it exceeds `n` layers (0 = never); absent means use the
-    /// server-wide `compact_threshold`.
     lens_compact: HashMap<String, usize>,
     inner: RwLock<SstableInner<V>>,
 }
@@ -757,18 +688,18 @@ impl<V: Clone + PartialEq + Codec> Sstable<V> {
     /// Open the store rooted at `base` (no extension — `.manifest` and
     /// `.run.<id>` files are derived from it), creating a fresh empty store if
     /// no manifest exists yet.
-    pub fn open(base: impl AsRef<Path>, key: Option<[u8; 32]>) -> io::Result<Self> {
+    pub fn open(base: impl AsRef<Path>) -> io::Result<Self> {
         let base = base.as_ref().to_path_buf();
         if let Some(parent) = base.parent() {
             fs::create_dir_all(parent)?;
         }
         let manifest_path = Self::manifest_path(&base);
         let inner = if manifest_path.exists() {
-            let data = read_manifest(&manifest_path, key)?;
+            let data = read_manifest(&manifest_path)?;
             let mut runs = Vec::with_capacity(data.run_ids.len());
             for id in &data.run_ids {
                 let path = Self::run_path(&base, *id);
-                let stats = read_run_footer(&path, key)?;
+                let stats = read_run_footer(&path)?;
                 runs.push(RunHandle {
                     id: *id,
                     path,
@@ -800,8 +731,6 @@ impl<V: Clone + PartialEq + Codec> Sstable<V> {
         };
         let store = Self {
             base,
-            key,
-            compression_level: DEFAULT_ZSTD_LEVEL,
             compact_threshold: crate::services::store::store::COMPACT_THRESHOLD,
             run_gc_threshold: crate::services::store::store::COMPACT_THRESHOLD,
             lens_compact: HashMap::default(),
@@ -822,10 +751,6 @@ impl<V: Clone + PartialEq + Codec> Sstable<V> {
         self.run_gc_threshold = n;
     }
 
-    pub fn set_compression_level(&mut self, level: i32) {
-        self.compression_level = level;
-    }
-
     fn persist_manifest_locked(&self, inner: &SstableInner<V>) -> io::Result<()> {
         let data = ManifestData {
             schema: inner.schema.clone(),
@@ -843,18 +768,11 @@ impl<V: Clone + PartialEq + Codec> Sstable<V> {
                 .map(|(k, v)| (k.clone(), *v))
                 .collect(),
         };
-        write_manifest(&Self::manifest_path(&self.base), &data, self.key)
+        write_manifest(&Self::manifest_path(&self.base), &data)
     }
 
-    /// Reconstruct this run's taus for `lens` at `epoch` into `Layer<V>`s,
-    /// grouped by `layer_id` (ascending — age order within the run) so the
-    /// result composes with [`layers_get`]/[`scan_layers`]. The run body
-    /// (all lenses it contains — see the module scoping note) is decoded once
-    /// and cached on `run.body`; every later call against the same run, for
-    /// any lens, reuses it instead of re-decompressing from disk.
     fn run_layers_for(
         run: &RunHandle<V>,
-        key: Option<[u8; 32]>,
         lens: &str,
         epoch: u64,
     ) -> io::Result<Vec<Layer<V>>> {
@@ -862,7 +780,7 @@ impl<V: Clone + PartialEq + Codec> Sstable<V> {
             if let Some(cached) = run.body.read().ok().and_then(|g| g.clone()) {
                 cached
             } else {
-                let decoded = Arc::new(read_run_entries::<V>(&run.path, key)?);
+                let decoded = Arc::new(read_run_entries::<V>(&run.path)?);
                 if let Ok(mut slot) = run.body.write() {
                     *slot = Some(decoded.clone());
                 }
@@ -933,7 +851,7 @@ impl<V: Clone + PartialEq + Codec> Sstable<V> {
                 .map(|run| run.id)
                 .collect();
             for run in inner.runs.iter().filter(|r| pending.contains(&r.id)) {
-                layers.extend(Self::run_layers_for(run, self.key, lens, epoch)?);
+                layers.extend(Self::run_layers_for(run, lens, epoch)?);
             }
             absorbed_ids = pending;
         }
@@ -988,7 +906,7 @@ impl<V: Clone + PartialEq + Codec> Sstable<V> {
                 let id = inner.next_run_id;
                 inner.next_run_id += 1;
                 let path = Self::run_path(&self.base, id);
-                let stats = write_run(&path, &entries, self.key, self.compression_level)?;
+                let stats = write_run(&path, &entries)?;
                 inner.runs.push(RunHandle {
                     id,
                     path,
@@ -1027,7 +945,7 @@ impl<V: Clone + PartialEq + Codec> Sstable<V> {
                 if !run.stats.contains_key(lens) {
                     continue;
                 }
-                layers.extend(Self::run_layers_for(run, self.key, lens, epoch)?);
+                layers.extend(Self::run_layers_for(run, lens, epoch)?);
             }
             if layers.is_empty() {
                 continue;
@@ -1059,7 +977,7 @@ impl<V: Clone + PartialEq + Codec> Sstable<V> {
             let id = inner.next_run_id;
             inner.next_run_id += 1;
             let path = Self::run_path(&self.base, id);
-            let stats = write_run(&path, &merged, self.key, self.compression_level)?;
+            let stats = write_run(&path, &merged)?;
             inner.runs = vec![RunHandle {
                 id,
                 path,
@@ -1132,7 +1050,7 @@ impl<V: Clone + PartialEq + Codec + Send + Sync + 'static> Store<V> for Sstable<
             {
                 continue;
             }
-            let Ok(layers) = Self::run_layers_for(run, self.key, lens, epoch) else {
+            let Ok(layers) = Self::run_layers_for(run, lens, epoch) else {
                 continue;
             };
             if let Some(v) = layers_get(&layers, coords, as_of) {
@@ -1168,7 +1086,7 @@ impl<V: Clone + PartialEq + Codec + Send + Sync + 'static> Store<V> for Sstable<
             if stats.count == 0 || stats.max_end <= start || stats.min_start >= end {
                 continue;
             }
-            if let Ok(layers) = Self::run_layers_for(run, self.key, lens, epoch) {
+            if let Ok(layers) = Self::run_layers_for(run, lens, epoch) {
                 combined.extend(layers);
             }
         }
@@ -1186,7 +1104,7 @@ impl<V: Clone + PartialEq + Codec + Send + Sync + 'static> Store<V> for Sstable<
         let epoch = *inner.lens_epoch.get(lens).unwrap_or(&0);
         let mut out: Vec<Layer<V>> = Vec::new();
         for run in inner.runs.iter() {
-            if let Ok(layers) = Self::run_layers_for(run, self.key, lens, epoch) {
+            if let Ok(layers) = Self::run_layers_for(run, lens, epoch) {
                 out.extend(layers);
             }
         }
@@ -1280,7 +1198,7 @@ mod tests {
     #[test]
     fn round_trips_through_memtable_only() {
         let base = tmp_base("mem-only");
-        let mut store: Sstable<i32> = Sstable::open(&base, None).unwrap();
+        let mut store: Sstable<i32> = Sstable::open(&base).unwrap();
         store.append("x", layer(1, &[(0, 10, 42)], 100)).unwrap();
         assert_eq!(store.at("x", 5), Some(42));
         assert_eq!(store.get("x", &[5], None), Some(42));
@@ -1290,7 +1208,7 @@ mod tests {
     #[test]
     fn round_trips_through_a_flushed_run() {
         let base = tmp_base("flush");
-        let mut store: Sstable<i32> = Sstable::open(&base, None).unwrap();
+        let mut store: Sstable<i32> = Sstable::open(&base).unwrap();
         store.append("x", layer(1, &[(0, 10, 42)], 100)).unwrap();
         assert!(store.checkpoint_flush().unwrap());
         // memtable is now empty; the value must come from the on-disk run.
@@ -1299,7 +1217,7 @@ mod tests {
 
         // Reopen from scratch: manifest + run files must reconstruct state.
         drop(store);
-        let reopened: Sstable<i32> = Sstable::open(&base, None).unwrap();
+        let reopened: Sstable<i32> = Sstable::open(&base).unwrap();
         assert_eq!(reopened.at("x", 5), Some(42));
         assert_eq!(reopened.lens_names(), vec!["x".to_string()]);
     }
@@ -1307,7 +1225,7 @@ mod tests {
     #[test]
     fn newest_wins_across_memtable_and_run() {
         let base = tmp_base("newest-wins");
-        let mut store: Sstable<i32> = Sstable::open(&base, None).unwrap();
+        let mut store: Sstable<i32> = Sstable::open(&base).unwrap();
         store.append("x", layer(1, &[(0, 10, 1)], 100)).unwrap();
         store.checkpoint_flush().unwrap(); // flush layer 1 to a run
         store.append("x", layer(2, &[(0, 10, 2)], 200)).unwrap(); // stays in memtable
@@ -1321,7 +1239,7 @@ mod tests {
     #[test]
     fn drop_then_recreate_hides_old_epoch_data() {
         let base = tmp_base("epoch");
-        let mut store: Sstable<i32> = Sstable::open(&base, None).unwrap();
+        let mut store: Sstable<i32> = Sstable::open(&base).unwrap();
         store.append("x", layer(1, &[(0, 10, 1)], 100)).unwrap();
         store.checkpoint_flush().unwrap();
         assert_eq!(store.at("x", 5), Some(1));
@@ -1340,7 +1258,7 @@ mod tests {
     #[test]
     fn run_gc_preserves_generations_and_values() {
         let base = tmp_base("run-gc");
-        let mut store: Sstable<i32> = Sstable::open(&base, None).unwrap();
+        let mut store: Sstable<i32> = Sstable::open(&base).unwrap();
         store.set_run_gc_threshold(2);
         for i in 0..5i64 {
             store
@@ -1370,26 +1288,9 @@ mod tests {
     }
 
     #[test]
-    fn encrypted_round_trip() {
-        let base = tmp_base("enc");
-        let key = [7u8; 32];
-        let mut store: Sstable<i32> = Sstable::open(&base, Some(key)).unwrap();
-        store.append("x", layer(1, &[(0, 10, 42)], 100)).unwrap();
-        store.checkpoint_flush().unwrap();
-        drop(store);
-
-        let reopened: Sstable<i32> = Sstable::open(&base, Some(key)).unwrap();
-        assert_eq!(reopened.at("x", 5), Some(42));
-
-        // Wrong key must fail to open (footer/manifest decrypt error).
-        let wrong = Sstable::<i32>::open(&base, Some([9u8; 32]));
-        assert!(wrong.is_err());
-    }
-
-    #[test]
     fn nd_round_trip_through_run() {
         let base = tmp_base("nd");
-        let mut store: Sstable<i32> = Sstable::open(&base, None).unwrap();
+        let mut store: Sstable<i32> = Sstable::open(&base).unwrap();
         let taus = vec![
             Tau::try_new_nd(&[(0, 100), (0, 50)], 1i32).unwrap(),
             Tau::try_new_nd(&[(0, 100), (50, 100)], 2i32).unwrap(),
@@ -1405,7 +1306,7 @@ mod tests {
     #[hegel::test]
     fn pbt_append_at_matches_reference_across_flushes(tc: TestCase) {
         let base = tmp_base(&format!("pbt-{}", tc.draw(gs::integers::<u64>())));
-        let mut store: Sstable<i32> = Sstable::open(&base, None).unwrap();
+        let mut store: Sstable<i32> = Sstable::open(&base).unwrap();
         let n = tc.draw(gs::integers::<usize>().min_value(1).max_value(10));
         let mut reference: Vec<(i64, i64, i32, i64)> = Vec::new(); // (start,end,value,written_at)
         let mut cursor: i64 = 0;
@@ -1482,7 +1383,7 @@ mod tests {
     fn pbt_sstable_matches_inmemory_reduce_sum(tc: TestCase) {
         let base = tmp_base(&format!("cmp-{}", tc.draw(gs::integers::<u64>())));
         let compact_threshold = tc.draw(gs::integers::<usize>().min_value(1).max_value(4));
-        let mut sst: Sstable<i32> = Sstable::open(&base, None).unwrap();
+        let mut sst: Sstable<i32> = Sstable::open(&base).unwrap();
         sst.set_compact_threshold(compact_threshold);
         let mut mem: InMemory<i32> = InMemory::with_threshold(compact_threshold);
 

@@ -1,6 +1,5 @@
 //! Dynamic runtime value stored by every base lens.
 //!
-//! A `Value` is the runtime analogue of [`crate::ql::ast::Literal`].
 //! Every base lens stores `Value`s, so a single `Database<Value>` can back
 //! any declared lens type (`int`, `float`, `str`, `bool`). The db service
 //! enforces, per lens, that appended values match the declared type - derived
@@ -24,7 +23,7 @@
 use std::io::{self, Read, Write};
 use std::sync::Arc;
 
-use crate::ql::ast::{Literal, Type};
+use crate::expr::Type;
 use crate::services::store::Codec;
 use crate::services::store::codec::Codec as DiskCodec;
 
@@ -68,31 +67,45 @@ impl Value {
     }
 }
 
-impl From<Literal> for Value {
-    fn from(l: Literal) -> Self {
-        match l {
-            Literal::Int(i) => Value::Int(i),
-            Literal::Float(f) => Value::Float(f),
-            // Both use Arc<str>; moving the Arc is a pointer copy, not a heap alloc.
-            Literal::Str(s) => Value::Str(s),
-            Literal::Bool(b) => Value::Bool(b),
-            Literal::Null => Value::Null,
-        }
+impl From<i64> for Value {
+    fn from(i: i64) -> Self {
+        Value::Int(i)
     }
 }
 
-/// Reference conversion: allows converting a `&Literal` to a `Value` without
-/// cloning the entire literal.  `Arc<str>` inside `Str` is bumped rather than
-/// heap-allocated, so this is O(1) for all variants.
-impl From<&Literal> for Value {
-    fn from(l: &Literal) -> Self {
-        match l {
-            Literal::Int(i) => Value::Int(*i),
-            Literal::Float(f) => Value::Float(*f),
-            Literal::Str(s) => Value::Str(s.clone()), // Arc bump
-            Literal::Bool(b) => Value::Bool(*b),
-            Literal::Null => Value::Null,
-        }
+impl From<f64> for Value {
+    fn from(f: f64) -> Self {
+        Value::Float(f)
+    }
+}
+
+impl From<bool> for Value {
+    fn from(b: bool) -> Self {
+        Value::Bool(b)
+    }
+}
+
+impl From<&str> for Value {
+    fn from(s: &str) -> Self {
+        Value::Str(Arc::from(s))
+    }
+}
+
+impl From<String> for Value {
+    fn from(s: String) -> Self {
+        Value::Str(Arc::from(s.as_str()))
+    }
+}
+
+impl From<Arc<str>> for Value {
+    fn from(s: Arc<str>) -> Self {
+        Value::Str(s)
+    }
+}
+
+impl From<()> for Value {
+    fn from(_: ()) -> Self {
+        Value::Null
     }
 }
 
@@ -304,19 +317,14 @@ mod tests {
     }
 
     #[hegel::test]
-    fn pbt_from_literal_owned_and_ref_agree(tc: TestCase) {
-        let v = tc.draw(value_gen());
-        let lit: Literal = match v.clone() {
-            Value::Int(i) => Literal::Int(i),
-            Value::Float(f) => Literal::Float(f),
-            Value::Str(s) => Literal::Str(s),
-            Value::Bool(b) => Literal::Bool(b),
-            Value::Null => Literal::Null,
-        };
-        let owned: Value = Value::from(lit.clone());
-        let by_ref: Value = Value::from(&lit);
-        assert_eq!(owned, v);
-        assert_eq!(by_ref, v);
+    fn pbt_from_primitives_roundtrips(tc: TestCase) {
+        let i = tc.draw(gs::integers::<i64>());
+        assert_eq!(Value::from(i), Value::Int(i));
+        let b = tc.draw(gs::booleans());
+        assert_eq!(Value::from(b), Value::Bool(b));
+        let s = tc.draw(gs::text().max_size(32));
+        assert_eq!(Value::from(s.as_str()), Value::Str(Arc::from(s.as_str())));
+        assert_eq!(Value::from(()), Value::Null);
     }
 
     #[hegel::test]
