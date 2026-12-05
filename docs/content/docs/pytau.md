@@ -96,8 +96,10 @@ k.exec("RANGE LENS temperature 0 100")    # [(0, 100, 1.5)]
 
 ## Example
 
-A runnable example is `crates/pytau/examples/embed.py`. Build and install `pytau`. Run it.
+A runnable example is `crates/pytau/examples/memory.py`. Build and install `pytau`. Run it.
 
 ```sh
-uv run python crates/pytau/examples/embed.py
+uv run python crates/pytau/examples/memory.py
 ```
+
+`crates/pytau/examples/durable.py` shows disk-backed and WAL-backed kernels that keep data across restarts, and `crates/pytau/examples/readings.csv` is the capture both examples ingest.

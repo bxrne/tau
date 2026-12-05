@@ -7,6 +7,7 @@
 **/.env
 crates/fuzztau/artifacts
 crates/fuzztau/corpus
+crates/pytau/examples/durable-data
 
 /target
 /crates/fuzztau/target
