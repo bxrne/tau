@@ -5,12 +5,11 @@
 //! DERIVE queries, extracted from executor.rs so it stays focused on dispatch
 //! and lifecycle.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
-
+use crate::expr::{AggFunc, BinOp, Expr, UnOp};
 use crate::model::{Layer, Timestamp};
-use crate::ql::ast::{AggFunc, BinOp, Expr, UnOp};
 use crate::services::db::{DbState, ExecError};
 use crate::value::Value;
 
@@ -87,7 +86,7 @@ pub(crate) fn eval_expr(
     t: Timestamp,
 ) -> Result<Option<Value>, ExecError> {
     match expr {
-        Expr::Lit(l) => Ok(Some(l.into())),
+        Expr::Lit(v) => Ok(Some(v.clone())),
         Expr::Ident(name) => eval_lens(state, name, t),
         Expr::Unary { op, expr } => match eval_expr(state, expr, t)? {
             None => Ok(None),
@@ -639,8 +638,8 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use super::*;
+    use crate::expr::Type;
     use crate::model::{Layer, Tau};
-    use crate::ql::ast::{Literal, Type};
     use crate::services::db::Database;
     use crate::services::db::DbState;
     use crate::services::store::InMemory;
@@ -937,7 +936,7 @@ mod tests {
     #[test]
     fn would_cycle_acyclic_returns_false() {
         let mut derived = HashMap::default();
-        derived.insert("b".to_string(), Expr::Lit(Literal::Int(1)));
+        derived.insert("b".to_string(), Expr::Lit(Value::Int(1)));
         let expr = Expr::Ident("b".into());
         let mut visited = HashSet::default();
         assert!(!would_cycle(&derived, "a", &expr, &mut visited));
@@ -946,7 +945,7 @@ mod tests {
     #[test]
     fn would_cycle_literal_never_cycles() {
         let derived = HashMap::default();
-        let expr = Expr::Lit(Literal::Int(42));
+        let expr = Expr::Lit(Value::Int(42));
         let mut visited = HashSet::default();
         assert!(!would_cycle(&derived, "anything", &expr, &mut visited));
     }
@@ -983,7 +982,7 @@ mod tests {
     fn eval_expr_literal_returns_value() {
         let state = make_int_state("x", &[]);
         assert_eq!(
-            eval_expr(&state, &Expr::Lit(Literal::Int(99)), 0).unwrap(),
+            eval_expr(&state, &Expr::Lit(Value::Int(99)), 0).unwrap(),
             Some(Value::Int(99))
         );
     }
@@ -994,7 +993,7 @@ mod tests {
         let expr = Expr::Binary {
             op: BinOp::Add,
             lhs: Box::new(Expr::Ident("x".into())),
-            rhs: Box::new(Expr::Lit(Literal::Int(10))),
+            rhs: Box::new(Expr::Lit(Value::Int(10))),
         };
         assert_eq!(eval_expr(&state, &expr, 5).unwrap(), Some(Value::Int(13)));
     }
@@ -1005,7 +1004,7 @@ mod tests {
         let expr = Expr::Binary {
             op: BinOp::Add,
             lhs: Box::new(Expr::Ident("x".into())),
-            rhs: Box::new(Expr::Lit(Literal::Int(1))),
+            rhs: Box::new(Expr::Lit(Value::Int(1))),
         };
         assert_eq!(eval_expr(&state, &expr, 5).unwrap(), None);
     }

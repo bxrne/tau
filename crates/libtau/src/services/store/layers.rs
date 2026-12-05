@@ -1,6 +1,5 @@
 use crate::model::{Layer, Tau, Timestamp};
-use rustc_hash::FxHashSet as HashSet;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashSet};
 
 /// Build sweep-line events from `layers`: one start and one end event per tau.
 ///

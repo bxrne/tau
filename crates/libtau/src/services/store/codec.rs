@@ -7,10 +7,6 @@
 
 use std::io::{self, Read, Write};
 
-/// Default zstd compression level for on-disk data. Valid range is 1-22;
-/// higher = better ratio, slower.
-pub const DEFAULT_ZSTD_LEVEL: i32 = 3;
-
 /// Trait for binary encoding/decoding of values.
 pub trait Codec: Sized {
     fn write_encoded<W: Write>(&self, writer: &mut W) -> io::Result<()>;

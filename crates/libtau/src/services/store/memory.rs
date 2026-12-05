@@ -1,7 +1,7 @@
 use crate::model::Layer;
 use crate::services::store::layers::compact_layers;
 use crate::services::store::store::{COMPACT_THRESHOLD, Store};
-use rustc_hash::FxHashMap as HashMap;
+use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
 
