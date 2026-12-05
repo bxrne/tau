@@ -147,5 +147,4 @@ local r2 = dstest.run_steps(5)
 
 ## Related
 
-- dstest skill: `~/.config/opencode/skills/dstest/SKILL.md`
 - dstest crate: linked via Cargo workspace
