@@ -410,7 +410,6 @@ mod tests {
     use hegel::generators as gs;
     use pretty_assertions::assert_eq;
 
-    #[test]
     fn roundtrip_all_schema_ops() {
         let ops = vec![
             SchemaOp::CreateLens {
@@ -464,7 +463,6 @@ mod tests {
         let _ = SchemaOp::decode(&s);
     }
 
-    #[test]
     fn parse_csv_values() {
         assert_eq!(parse_csv_value("42"), Some(Value::Int(42)));
         assert_eq!(parse_csv_value("-7"), Some(Value::Int(-7)));

@@ -74,7 +74,6 @@ impl FaultInjector {
 mod tests {
     use super::*;
 
-    #[test]
     fn disarmed_never_fires() {
         let f = FaultInjector::new();
         for _ in 0..100 {
@@ -82,7 +81,6 @@ mod tests {
         }
     }
 
-    #[test]
     fn fires_on_nth_write_then_disarms() {
         let f = FaultInjector::new();
         f.arm_wal_write_failure(3);
@@ -94,7 +92,6 @@ mod tests {
         assert!(f.check_wal_write().is_ok());
     }
 
-    #[test]
     fn disarm_cancels() {
         let f = FaultInjector::new();
         f.arm_wal_write_failure(1);

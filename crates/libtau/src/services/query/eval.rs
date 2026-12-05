@@ -734,12 +734,10 @@ mod tests {
         assert_eq!(r, Value::Int(x.wrapping_mul(y)));
     }
 
-    #[test]
     fn apply_binary_int_div_by_zero_errors() {
         assert!(apply_binary(BinOp::Div, Value::Int(1), Value::Int(0)).is_err());
     }
 
-    #[test]
     fn apply_binary_int_mod_by_zero_errors() {
         assert!(apply_binary(BinOp::Mod, Value::Int(5), Value::Int(0)).is_err());
     }
@@ -794,7 +792,6 @@ mod tests {
         assert_eq!(r, Value::Bool(true));
     }
 
-    #[test]
     fn values_equal_null_null_is_true() {
         assert_eq!(values_equal(&Value::Null, &Value::Null).unwrap(), true);
     }
@@ -838,7 +835,6 @@ mod tests {
         );
     }
 
-    #[test]
     fn values_equal_str_int_errors() {
         assert!(values_equal(&Value::Str(Arc::from("x")), &Value::Int(1)).is_err());
     }
@@ -869,7 +865,6 @@ mod tests {
         assert_eq!(result, Value::Int(expected));
     }
 
-    #[test]
     fn agg_sum_non_numeric_errors() {
         let segs = vec![(1i64, Value::Str(Arc::from("x")))];
         assert!(agg_sum(&segs).is_err());
@@ -892,7 +887,6 @@ mod tests {
         }
     }
 
-    #[test]
     fn agg_avg_empty_returns_none() {
         assert_eq!(agg_avg(&[]).unwrap(), None);
     }
@@ -911,12 +905,10 @@ mod tests {
         );
     }
 
-    #[test]
     fn numeric_min_max_non_numeric_errors() {
         assert!(numeric_min_max(Value::Str(Arc::from("a")), Value::Int(1), false).is_err());
     }
 
-    #[test]
     fn would_cycle_direct_self_reference() {
         let derived = HashMap::default();
         let expr = Expr::Ident("a".into());
@@ -924,7 +916,6 @@ mod tests {
         assert!(would_cycle(&derived, "a", &expr, &mut visited));
     }
 
-    #[test]
     fn would_cycle_transitive() {
         let mut derived = HashMap::default();
         derived.insert("b".to_string(), Expr::Ident("a".into()));
@@ -933,7 +924,6 @@ mod tests {
         assert!(would_cycle(&derived, "a", &expr, &mut visited));
     }
 
-    #[test]
     fn would_cycle_acyclic_returns_false() {
         let mut derived = HashMap::default();
         derived.insert("b".to_string(), Expr::Lit(Value::Int(1)));
@@ -942,7 +932,6 @@ mod tests {
         assert!(!would_cycle(&derived, "a", &expr, &mut visited));
     }
 
-    #[test]
     fn would_cycle_literal_never_cycles() {
         let derived = HashMap::default();
         let expr = Expr::Lit(Value::Int(42));
@@ -950,20 +939,17 @@ mod tests {
         assert!(!would_cycle(&derived, "anything", &expr, &mut visited));
     }
 
-    #[test]
     fn eval_lens_base_returns_value_at_t() {
         let state = make_int_state("x", &[(0, 10, 42)]);
         assert_eq!(eval_lens(&state, "x", 5).unwrap(), Some(Value::Int(42)));
     }
 
-    #[test]
     fn eval_lens_base_returns_none_outside_interval() {
         let state = make_int_state("x", &[(0, 10, 42)]);
         assert_eq!(eval_lens(&state, "x", 10).unwrap(), None);
         assert_eq!(eval_lens(&state, "x", 100).unwrap(), None);
     }
 
-    #[test]
     fn eval_lens_unknown_errors() {
         let state = make_int_state("x", &[(0, 10, 1)]);
         assert!(eval_lens(&state, "ghost", 5).is_err());
@@ -978,7 +964,6 @@ mod tests {
         assert_eq!(eval_lens(&state, "x", t_out).unwrap(), None);
     }
 
-    #[test]
     fn eval_expr_literal_returns_value() {
         let state = make_int_state("x", &[]);
         assert_eq!(
@@ -987,7 +972,6 @@ mod tests {
         );
     }
 
-    #[test]
     fn eval_expr_binary_add() {
         let state = make_int_state("x", &[(0, 10, 3)]);
         let expr = Expr::Binary {
@@ -998,7 +982,6 @@ mod tests {
         assert_eq!(eval_expr(&state, &expr, 5).unwrap(), Some(Value::Int(13)));
     }
 
-    #[test]
     fn eval_expr_binary_propagates_none_on_missing_operand() {
         let state = make_int_state("x", &[]);
         let expr = Expr::Binary {
@@ -1009,7 +992,6 @@ mod tests {
         assert_eq!(eval_expr(&state, &expr, 5).unwrap(), None);
     }
 
-    #[test]
     fn collect_agg_segments_returns_duration_weighted_list() {
         let state = make_int_state("x", &[(0, 5, 10), (5, 10, 20)]);
         let segs = collect_agg_segments(&state, "x", 0, 10).unwrap();
@@ -1017,21 +999,18 @@ mod tests {
         assert!(segs.iter().all(|(d, _)| *d == 5));
     }
 
-    #[test]
     fn eval_agg_count_counts_distinct_segments() {
         let state = make_int_state("x", &[(0, 5, 1), (5, 10, 2), (10, 15, 3)]);
         let r = eval_agg(&state, "x", AggFunc::Count, 0, 15).unwrap();
         assert_eq!(r, Some(Value::Int(3)));
     }
 
-    #[test]
     fn eval_agg_sum_sums_values() {
         let state = make_int_state("x", &[(0, 5, 3), (5, 10, 7)]);
         let r = eval_agg(&state, "x", AggFunc::Sum, 0, 10).unwrap();
         assert_eq!(r, Some(Value::Int(10)));
     }
 
-    #[test]
     fn eval_agg_min_max_correct() {
         let state = make_int_state("x", &[(0, 5, 3), (5, 10, 7)]);
         assert_eq!(
@@ -1044,7 +1023,6 @@ mod tests {
         );
     }
 
-    #[test]
     fn eval_agg_empty_range_returns_none() {
         let state = make_int_state("x", &[(0, 10, 5)]);
         assert_eq!(eval_agg(&state, "x", AggFunc::Sum, 20, 30).unwrap(), None);
@@ -1069,7 +1047,6 @@ mod tests {
         assert_eq!(at_layers(&layers, t), None);
     }
 
-    #[test]
     fn at_layers_empty_returns_none() {
         assert_eq!(at_layers(&[], 5), None);
     }

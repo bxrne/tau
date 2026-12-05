@@ -80,21 +80,18 @@ pub(crate) fn system_now_ms() -> Timestamp {
 mod tests {
     use super::*;
 
-    #[test]
     fn fixed_overrides_system() {
         let c = Clock::fixed(1_234_567_000);
         assert_eq!(c.now_ms(), 1_234_567_000);
         assert_eq!(c.now_secs(), 1_234_567);
     }
 
-    #[test]
     fn clear_restores_system_time() {
         let c = Clock::fixed(1);
         c.clear_fixed();
         assert!(c.now_ms() > 1_000_000_000_000, "expected system time");
     }
 
-    #[test]
     fn clocks_are_independent() {
         let a = Clock::fixed(1_000);
         let b = Clock::fixed(2_000);

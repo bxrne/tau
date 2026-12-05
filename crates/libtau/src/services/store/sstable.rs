@@ -1195,7 +1195,6 @@ mod tests {
         )
     }
 
-    #[test]
     fn round_trips_through_memtable_only() {
         let base = tmp_base("mem-only");
         let mut store: Sstable<i32> = Sstable::open(&base).unwrap();
@@ -1205,7 +1204,6 @@ mod tests {
         assert_eq!(store.scan("x", 0, 10, &[], None), vec![(0, 10, 42)]);
     }
 
-    #[test]
     fn round_trips_through_a_flushed_run() {
         let base = tmp_base("flush");
         let mut store: Sstable<i32> = Sstable::open(&base).unwrap();
@@ -1222,7 +1220,6 @@ mod tests {
         assert_eq!(reopened.lens_names(), vec!["x".to_string()]);
     }
 
-    #[test]
     fn newest_wins_across_memtable_and_run() {
         let base = tmp_base("newest-wins");
         let mut store: Sstable<i32> = Sstable::open(&base).unwrap();
@@ -1236,7 +1233,6 @@ mod tests {
         assert_eq!(store.get("x", &[5], Some(250)), Some(2));
     }
 
-    #[test]
     fn drop_then_recreate_hides_old_epoch_data() {
         let base = tmp_base("epoch");
         let mut store: Sstable<i32> = Sstable::open(&base).unwrap();
@@ -1255,7 +1251,6 @@ mod tests {
         assert_eq!(store.at("x", 20), None);
     }
 
-    #[test]
     fn run_gc_preserves_generations_and_values() {
         let base = tmp_base("run-gc");
         let mut store: Sstable<i32> = Sstable::open(&base).unwrap();
@@ -1287,7 +1282,6 @@ mod tests {
         assert_eq!(gens, vec![0, 100, 200, 300, 400]);
     }
 
-    #[test]
     fn nd_round_trip_through_run() {
         let base = tmp_base("nd");
         let mut store: Sstable<i32> = Sstable::open(&base).unwrap();

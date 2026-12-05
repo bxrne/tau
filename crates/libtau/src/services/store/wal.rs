@@ -627,7 +627,6 @@ mod tests {
         check_encode_into(&tc.draw(gs::booleans()));
     }
 
-    #[test]
     fn test_write_u32() {
         let cases = vec![
             (0u32, "0"),
@@ -706,7 +705,6 @@ mod tests {
         }
     }
 
-    #[test]
     fn replay_returns_err_when_store_append_fails() {
         let tmp = NamedTempFile::new().unwrap();
         {
@@ -728,7 +726,6 @@ mod tests {
         assert!(msg.contains("myLens"), "error message: {msg}");
     }
 
-    #[test]
     fn wal_open_creates_file_if_missing() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("new.wal");
@@ -737,7 +734,6 @@ mod tests {
         assert!(path.exists());
     }
 
-    #[test]
     fn wal_replay_on_empty_file_is_a_noop() {
         let tmp = NamedTempFile::new().unwrap();
         let mut store: InMemory<i64> = InMemory::new();

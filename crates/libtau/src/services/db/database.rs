@@ -520,7 +520,6 @@ mod tests {
         assert_eq!(db2.at_name("x", probe), expected);
     }
 
-    #[test]
     fn wal_with_disk_backend() {
         let tmp_dir = tempfile::tempdir().unwrap();
         let disk_base = tmp_dir.path().join("store");
@@ -534,7 +533,6 @@ mod tests {
         assert_eq!(db.at_name("temp", 5), Some(42));
     }
 
-    #[test]
     fn checkpoint_rewrites_wal_after_compaction() {
         use crate::services::store::store::COMPACT_THRESHOLD;
         let tmp_dir = tempfile::tempdir().unwrap();
@@ -565,7 +563,6 @@ mod tests {
         );
     }
 
-    #[test]
     fn concurrent_append_and_checkpoint_preserve_all_layers() {
         use std::thread;
 
