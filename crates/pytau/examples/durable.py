@@ -15,7 +15,7 @@ import csv
 import shutil
 from pathlib import Path
 
-import pytau
+import tau
 
 CSV = Path(__file__).with_name("readings.csv")
 DATA = Path(__file__).with_name("durable-data")
@@ -35,32 +35,32 @@ WAL.unlink(missing_ok=True)
 # Disk backend: each database gets <dir>/<name>.manifest, <name>.run.<id>,
 # and <name>.wal. `CREATE DATABASE` on an existing manifest re-opens it, so a
 # restart keeps both the schema and the appended layers.
-kernel = pytau.Kernel.with_disk_backend(str(DATA))
-kernel.exec("CREATE DATABASE readings")
-kernel.exec("USE DATABASE readings")
-kernel.exec("CREATE LENS temp float")
+kernel = tau.Tau.with_disk_backend(str(DATA))
+kernel.create_database("readings")
+kernel.use_database("readings")
+kernel.create_lens("temp", "float")
 for start, end, temp in readings():
-    kernel.exec(f"APPEND LENS temp {start} {end} {temp}")
+    kernel.append("temp", start, end, temp)
 
 del kernel  # process exit: drop the kernel and close its files
 
-kernel = pytau.Kernel.with_disk_backend(str(DATA))
-kernel.exec("CREATE DATABASE readings")  # re-open the manifest
-kernel.exec("USE DATABASE readings")
-print("disk  AT 90s after restart:", kernel.exec("AT LENS temp 90"))
-print("disk  RANGE 300-600:", kernel.exec("RANGE LENS temp 300 600"))
+kernel = tau.Tau.with_disk_backend(str(DATA))  # re-open the manifest
+kernel.create_database("readings")  # re-open the manifest
+kernel.use_database("readings")
+print("disk  AT 90s after restart:", kernel.at("temp", 90))
+print("disk  RANGE 300-600:", kernel.range("temp", 300, 600))
 print("disk  files:", sorted(p.name for p in DATA.iterdir()))
 del kernel
 
 # WAL kernel: a single `default` database, durable through one log file.
 # Smaller footprint than the disk backend; good for one lens set.
-kernel = pytau.Kernel.with_wal(str(WAL))
-kernel.exec("CREATE LENS temp float")
+kernel = tau.Tau.with_wal(str(WAL))
+kernel.create_lens("temp", "float")
 for start, end, temp in readings():
-    kernel.exec(f"APPEND LENS temp {start} {end} {temp}")
+    kernel.append("temp", start, end, temp)
 
 del kernel
 
-kernel = pytau.Kernel.with_wal(str(WAL))  # replays the log on open
-print("wal   AT 90s after replay:", kernel.exec("AT LENS temp 90"))
+kernel = tau.Tau.with_wal(str(WAL))  # replays the log on open
+print("wal   AT 90s after replay:", kernel.at("temp", 90))
 print("wal   bytes:", WAL.stat().st_size)

@@ -3,7 +3,7 @@ requires = ["maturin>=1.0,<2.0"]
 build-backend = "maturin"
 
 [project]
-name = "pytau"
+name = "tau"
 description = "Python bindings to embed tau cleanly and run within another project."
 readme = "README.md"
 requires-python = ">=3.9"
@@ -14,7 +14,7 @@ dynamic = ["version"]
 dev = ["maturin>=1.0,<2.0", "ruff", "ty"]
 
 [tool.maturin]
-module-name = "pytau"
+module-name = "tau"
 features = ["extension-module"]
 include = ["pytau.pyi"]
 

@@ -360,7 +360,16 @@ impl Wal {
         for line in reader.lines() {
             let line = line?;
             let line = line.trim();
-            if line.is_empty() || line.starts_with("S:") {
+            if line.is_empty() {
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("S:") {
+                if let Some((_, op_text)) = rest.split_once(' ')
+                    && let Some(crate::schema::SchemaOp::DropLens { name }) =
+                        crate::schema::SchemaOp::decode(op_text)
+                {
+                    store.drop_lens(&name);
+                }
                 continue;
             }
 

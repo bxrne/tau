@@ -927,8 +927,8 @@ impl DbService {
         state.compact_overrides.remove(name);
         let in_xderived = state.xderived.remove(name).is_some();
         if in_types || in_derived || in_xderived {
-            state.db.drop_lens(name);
             if !in_replay {
+                state.db.drop_lens(name);
                 let op = SchemaOp::DropLens { name: name.into() };
                 state.db.append_schema(&op.encode())?;
             }
