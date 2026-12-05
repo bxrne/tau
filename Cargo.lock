@@ -1188,6 +1188,7 @@ dependencies = [
 name = "pytau"
 version = "0.0.0"
 dependencies = [
+ "libtau",
  "pyo3",
 ]
 
