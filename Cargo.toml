@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/libtau",
+    "crates/libtau", "crates/pytau",
     "crates/tau",
     "crates/tauctl",
 ]
