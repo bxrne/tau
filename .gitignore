@@ -12,3 +12,7 @@ crates/fuzztau/corpus
 /crates/fuzztau/target
 /demo
 /sample_data
+.wrangler/cache/pages.json
+.wrangler/cache/wrangler-account.json
+docs/.wrangler/cache/pages.json
+docs/.wrangler/cache/wrangler-account.json
