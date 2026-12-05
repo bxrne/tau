@@ -1,0 +1,35 @@
+name: pytau
+
+on:
+  pull_request:
+    branches: [master]
+    paths:
+      - "crates/pytau/**"
+      - ".github/workflows/pytau.yml"
+  push:
+    branches: [master]
+    paths:
+      - "crates/pytau/**"
+      - ".github/workflows/pytau.yml"
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: pytau
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: PyO3/maturin-action@v1
+        with:
+          working-directory: crates/pytau
+          command: build
+          args: --release --out dist
+      - name: Smoke test
+        run: |
+          python -m pip install crates/pytau/dist/*.whl
+          python -c "import pytau; print(pytau.__name__)"
