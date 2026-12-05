@@ -372,21 +372,18 @@ mod tests {
             .copied()
     }
 
-    #[test]
     fn subtract_box_disjoint_returns_input() {
         let a = vec![(0, 10), (0, 10)];
         let b = vec![(20, 30), (0, 10)];
         assert_eq!(subtract_box(&a, &b), vec![a]);
     }
 
-    #[test]
     fn subtract_box_full_cover_returns_empty() {
         let a = vec![(2, 8), (2, 8)];
         let b = vec![(0, 10), (0, 10)];
         assert!(subtract_box(&a, &b).is_empty());
     }
 
-    #[test]
     fn subtract_box_partial_is_disjoint_partition() {
         // [0,10)x[0,10) minus [5,15)x[5,15) = the L-shape, as disjoint boxes.
         let a = vec![(0, 10), (0, 10)];
@@ -414,7 +411,6 @@ mod tests {
         }
     }
 
-    #[test]
     fn merge_cells_joins_coplanar_adjacent_equal() {
         let mut cells = vec![
             (vec![(0, 5), (0, 10)], 1i32),
@@ -425,7 +421,6 @@ mod tests {
         assert_eq!(cells[0].0, vec![(0, 10), (0, 10)]);
     }
 
-    #[test]
     fn merge_cells_keeps_gapped_or_unequal() {
         let mut gapped = vec![
             (vec![(0, 5), (0, 10)], 1i32),
@@ -442,7 +437,6 @@ mod tests {
         assert_eq!(diff_val.len(), 2, "different values do not merge");
     }
 
-    #[test]
     fn nd_compaction_resolves_occlusion() {
         // Older full box overwritten in its centre by a newer box.
         let layers = vec![

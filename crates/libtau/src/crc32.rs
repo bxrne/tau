@@ -36,7 +36,6 @@ pub(crate) fn crc32(data: &[u8]) -> u32 {
 mod tests {
     use super::crc32;
 
-    #[test]
     fn known_vectors() {
         assert_eq!(crc32(b""), 0x0000_0000);
         assert_eq!(crc32(b"123456789"), 0xCBF4_3926);

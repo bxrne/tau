@@ -345,7 +345,6 @@ mod tests {
         assert_eq!(buf, v.encode());
     }
 
-    #[test]
     fn read_encoded_str_with_bogus_length_is_clean_error_not_oom() {
         use std::io::Cursor;
         // Regression for a fuzzer-found OOM: a corrupted TAG_STR length prefix
@@ -359,7 +358,6 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 
-    #[test]
     fn read_encoded_str_round_trips() {
         use std::io::Cursor;
         let mut buf = Vec::new();

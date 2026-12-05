@@ -1,12 +1,12 @@
 [package]
-name = "pytau"
+name = "tau"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 description.workspace = true
 
 [lib]
-name = "pytau"
+name = "tau"
 crate-type = ["cdylib", "rlib"]
 
 [features]

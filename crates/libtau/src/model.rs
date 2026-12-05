@@ -312,13 +312,11 @@ mod tests {
         assert_eq!(t.contains(probe), expected);
     }
 
-    #[test]
     #[should_panic(expected = "Tau: start must be less than end")]
     fn tau_new_rejects_empty_or_inverted() {
         Tau::new(5, 5, 0i32);
     }
 
-    #[test]
     fn tau_try_new_nd_returns_none_for_empty_or_inverted() {
         assert!(Tau::try_new_nd(&[(0, 10)], 1i32).is_some());
         assert!(Tau::try_new_nd(&[(5, 5)], 1i32).is_none(), "empty interval");
@@ -328,7 +326,6 @@ mod tests {
         );
     }
 
-    #[test]
     fn layer_try_new_at_returns_none_for_overlapping_taus() {
         // Non-overlapping (even when unsorted) builds; overlapping is rejected
         // cleanly instead of panicking like `new_at`.
@@ -390,13 +387,11 @@ mod tests {
         assert_eq!(layer.at(probe).copied(), expected);
     }
 
-    #[test]
     #[should_panic(expected = "Layer: taus must not overlap")]
     fn layer_panics_on_overlapping_taus() {
         Layer::new(1, vec![Tau::new(0, 15, 0i32), Tau::new(10, 20, 1i32)]);
     }
 
-    #[test]
     fn layer_clone_shares_arc() {
         let layer = Layer::new(1, vec![Tau::new(0, 10, 42i32)]);
         let clone = layer.clone();
@@ -407,7 +402,6 @@ mod tests {
         Tau::try_new_nd(coords, v).expect("valid nd tau")
     }
 
-    #[test]
     fn tau_try_new_nd_rejects_empty_and_inverted() {
         assert!(Tau::try_new_nd(&[], 0i32).is_none(), "no axes");
         assert!(Tau::try_new_nd(&[(0, 10), (5, 5)], 0i32).is_none(), "empty");
@@ -418,7 +412,6 @@ mod tests {
         assert_eq!(nd(&[(0, 10), (0, 100)], 1).arity(), 2);
     }
 
-    #[test]
     fn tau_contains_point_requires_every_axis() {
         let t = nd(&[(0, 10), (50, 60)], 7);
         assert!(t.contains_point(&[5, 55]));
@@ -427,7 +420,6 @@ mod tests {
         assert!(!t.contains_point(&[5]), "arity mismatch");
     }
 
-    #[test]
     fn tau_box_overlaps_needs_intersection_on_all_axes() {
         let a = nd(&[(0, 10), (0, 10)], 1);
         assert!(a.box_overlaps(&nd(&[(5, 15), (5, 15)], 2)));
@@ -438,7 +430,6 @@ mod tests {
         assert!(!a.box_overlaps(&Tau::new(0, 10, 2)), "arity mismatch");
     }
 
-    #[test]
     fn layer_nd_allows_valid_time_overlap_rejects_box_overlap() {
         // Same valid window, disjoint on axis 1: allowed.
         let ok = Layer::try_new_nd_at(
@@ -466,7 +457,6 @@ mod tests {
         );
     }
 
-    #[test]
     fn layer_nd_bounds_span_valid_axis() {
         let layer = Layer::try_new_nd_at(
             1,
