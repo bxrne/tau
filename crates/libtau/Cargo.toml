@@ -10,10 +10,20 @@ publish = false
 name = "libtau"
 path = "src/lib.rs"
 
+[features]
+default = []
+# Register tikv-jemallocator as the global allocator. The feature has no
+# effect on MSVC targets, where tikv-jemallocator does not build.
+jemalloc = ["dep:tikv-jemallocator"]
+
 [dependencies]
+tikv-jemallocator = { workspace = true, optional = true }
 
 [dev-dependencies]
 hegeltest.workspace = true
 hegeltest-macros.workspace = true
 pretty_assertions.workspace = true
 tempfile.workspace = true
+
+[lints]
+workspace = true
