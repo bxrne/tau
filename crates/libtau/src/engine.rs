@@ -273,16 +273,13 @@ impl Tau {
     /// # Errors
     ///
     /// Returns [`ExecError::DuplicateLens`] when the name is used.
-    pub fn create_lens<'a>(&'a self, name: &'a str, ty: Type) -> Result<BaseLens<'a>, ExecError> {
+    pub fn create_lens<'a>(&'a self, name: &'a str, ty: Type) -> Result<Lens<'a>, ExecError> {
         self.db.apply_lens_op(LensOp::CreateLens {
             name: name.into(),
             ty,
             axes: vec![],
         })?;
-        Ok(BaseLens {
-            lens: self.lens(name),
-            _kind: std::marker::PhantomData,
-        })
+        Ok(self.lens(name))
     }
 
     /// Create a multi-axis (N-D) base lens and return a fluent handle to it.
@@ -296,16 +293,13 @@ impl Tau {
         name: &'a str,
         ty: Type,
         axes: &[&str],
-    ) -> Result<BaseLens<'a>, ExecError> {
+    ) -> Result<Lens<'a>, ExecError> {
         self.db.apply_lens_op(LensOp::CreateLens {
             name: name.into(),
             ty,
             axes: axes.iter().map(|s| (*s).to_string()).collect(),
         })?;
-        Ok(BaseLens {
-            lens: self.lens(name),
-            _kind: std::marker::PhantomData,
-        })
+        Ok(self.lens(name))
     }
 
     /// Create a lazy derived lens computed on read from `expr`.
@@ -319,16 +313,13 @@ impl Tau {
         name: &'a str,
         expr: Expr,
         range: Option<(Timestamp, Timestamp)>,
-    ) -> Result<DerivedLens<'a>, ExecError> {
+    ) -> Result<Lens<'a>, ExecError> {
         self.db.apply_lens_op(LensOp::Derive {
             name: name.into(),
             expr,
             range,
         })?;
-        Ok(DerivedLens {
-            lens: self.lens(name),
-            _kind: std::marker::PhantomData,
-        })
+        Ok(self.lens(name))
     }
 
     /// Create a materialised derived lens (`xderive`) auto-refreshed on source writes.
@@ -342,252 +333,13 @@ impl Tau {
         name: &'a str,
         expr: Expr,
         range: Option<(Timestamp, Timestamp)>,
-    ) -> Result<MaterialisedLens<'a>, ExecError> {
+    ) -> Result<Lens<'a>, ExecError> {
         self.db.apply_lens_op(LensOp::Xderive {
             name: name.into(),
             expr,
             range,
         })?;
-        Ok(MaterialisedLens {
-            lens: self.lens(name),
-            _kind: std::marker::PhantomData,
-        })
-    }
-
-    /// Drop a lens (base or derived).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ExecError::UnknownLens`] when the name does not exist.
-    pub fn drop_lens(&self, name: &str) -> Result<(), ExecError> {
-        self.db
-            .apply_lens_op(LensOp::DropLens { name: name.into() })
-    }
-
-    /// Set a time-to-live in seconds for a lens.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ExecError::UnknownLens`] for an unknown name.
-    pub fn set_ttl(&self, name: &str, secs: i64) -> Result<(), ExecError> {
-        self.db.apply_lens_op(LensOp::SetTtl {
-            name: name.into(),
-            secs,
-        })
-    }
-
-    /// Remove the time-to-live of a lens.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ExecError::UnknownLens`] for an unknown name.
-    pub fn unset_ttl(&self, name: &str) -> Result<(), ExecError> {
-        self.db
-            .apply_lens_op(LensOp::UnsetTtl { name: name.into() })
-    }
-
-    /// Set a compaction threshold override for a lens.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ExecError::UnknownLens`] for an unknown name.
-    pub fn set_compact(&self, name: &str, threshold: usize) -> Result<(), ExecError> {
-        self.db.apply_lens_op(LensOp::SetCompact {
-            name: name.into(),
-            threshold,
-        })
-    }
-
-    /// Remove the compaction threshold override of a lens.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ExecError::UnknownLens`] for an unknown name.
-    pub fn unset_compact(&self, name: &str) -> Result<(), ExecError> {
-        self.db
-            .apply_lens_op(LensOp::UnsetCompact { name: name.into() })
-    }
-
-    /// Append a single interval `[start, end) -> value` as a new layer.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ExecError::UnknownLens`], [`ExecError::InvalidRange`] or
-    /// [`ExecError::TypeMismatch`].
-    pub fn append(
-        &self,
-        lens: &str,
-        start: Timestamp,
-        end: Timestamp,
-        value: impl Into<Value>,
-    ) -> Result<(), ExecError> {
-        self.db.apply_lens_op(LensOp::Append {
-            name: lens.into(),
-            taus: vec![(start, end, value.into())],
-        })
-    }
-
-    /// Append multiple non-overlapping intervals atomically as one layer.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ExecError::UnknownLens`], [`ExecError::InvalidRange`] or
-    /// [`ExecError::TypeMismatch`].
-    pub fn append_batch(
-        &self,
-        lens: &str,
-        taus: Vec<(Timestamp, Timestamp, Value)>,
-    ) -> Result<(), ExecError> {
-        self.db.apply_lens_op(LensOp::Append {
-            name: lens.into(),
-            taus,
-        })
-    }
-
-    /// Append N-dimensional orthotope intervals atomically as one layer.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ExecError::UnknownLens`], [`ExecError::InvalidRange`] or
-    /// [`ExecError::TypeMismatch`].
-    pub fn append_nd(
-        &self,
-        lens: &str,
-        taus: Vec<(Vec<(Timestamp, Timestamp)>, Value)>,
-    ) -> Result<(), ExecError> {
-        self.db.apply_lens_op(LensOp::AppendNd {
-            name: lens.into(),
-            taus,
-        })
-    }
-
-    /// Bulk-load `start,end,value` rows from a CSV file into a single layer.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ExecError::Io`] when the file cannot be read or parsed, and
-    /// [`ExecError::InvalidRange`] for overlapping rows.
-    pub fn copy_csv(&self, lens: &str, path: impl AsRef<Path>) -> Result<(), ExecError> {
-        self.db.apply_lens_op(LensOp::CopyCsv {
-            name: lens.into(),
-            path: path.as_ref().to_string_lossy().into_owned(),
-        })
-    }
-
-    /// Point lookup at valid timestamp `t` (newest layer wins).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ExecError::UnknownLens`] or [`ExecError::InvalidExpr`].
-    pub fn at(&self, lens: &str, t: Timestamp) -> Result<Option<Value>, ExecError> {
-        self.query.at(lens, t)
-    }
-
-    /// Bitemporal point lookup at valid time `t` as of transaction time `as_of` (ms).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ExecError::UnknownLens`] for an unknown name.
-    pub fn at_as_of(
-        &self,
-        lens: &str,
-        t: Timestamp,
-        as_of: i64,
-    ) -> Result<Option<Value>, ExecError> {
-        self.query.at_as_of(lens, t, as_of)
-    }
-
-    /// Point lookup pinned to a specific physical layer id.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ExecError::UnknownLens`] for an unknown name.
-    pub fn at_layer(
-        &self,
-        lens: &str,
-        t: Timestamp,
-        layer_id: u64,
-    ) -> Result<Option<Value>, ExecError> {
-        self.query.at_layer(lens, t, layer_id)
-    }
-
-    /// N-dimensional point lookup across all declared axes, optionally scoped by `as_of`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ExecError::UnknownLens`] or [`ExecError::InvalidExpr`] on an
-    /// arity mismatch.
-    pub fn at_nd(
-        &self,
-        lens: &str,
-        coords: &[Timestamp],
-        as_of: Option<i64>,
-    ) -> Result<Option<Value>, ExecError> {
-        self.query.at_nd(lens, coords, as_of)
-    }
-
-    /// Build a composable range query over `[start, end)`.
-    #[must_use]
-    pub const fn range<'a>(
-        &'a self,
-        lens: &'a str,
-        start: Timestamp,
-        end: Timestamp,
-    ) -> RangeQuery<'a> {
-        RangeQuery {
-            engine: self,
-            lens,
-            start,
-            end,
-            filter: None,
-            limit: None,
-            offset: None,
-        }
-    }
-
-    /// N-dimensional range scan along valid time `[start, end)` with remaining axes fixed.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ExecError::InvalidRange`] for an empty range, and
-    /// [`ExecError::InvalidExpr`] on an arity mismatch.
-    pub fn range_nd(
-        &self,
-        lens: &str,
-        start: Timestamp,
-        end: Timestamp,
-        fixed: &[Timestamp],
-    ) -> Result<Vec<(Timestamp, Timestamp, Value)>, ExecError> {
-        self.query.range_nd(lens, start, end, fixed)
-    }
-
-    /// Aggregate `lens` over `[start, end)` using `func`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ExecError::InvalidRange`] for an empty range, and
-    /// [`ExecError::UnknownLens`] for an unknown name.
-    pub fn reduce(
-        &self,
-        lens: &str,
-        start: Timestamp,
-        end: Timestamp,
-        func: AggFunc,
-    ) -> Result<Option<Value>, ExecError> {
-        self.query.reduce(lens, start, end, func)
-    }
-
-    /// Layer history metadata for `lens`, optionally filtered to layers overlapping `range`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ExecError::UnknownLens`] for an unknown name.
-    pub fn history(
-        &self,
-        lens: &str,
-        range: Option<(Timestamp, Timestamp)>,
-    ) -> Result<Vec<LayerInfo>, ExecError> {
-        self.query.history(lens, range)
+        Ok(self.lens(name))
     }
 
     /// The engine's virtual clock (for deterministic simulation).
@@ -628,37 +380,11 @@ impl Default for Tau {
     }
 }
 
-/// Marker for a base lens: writable, storage-backed.
-pub struct Base;
-
-/// Marker for a lazy derived lens: read-only.
-pub struct Derived;
-
-/// Marker for a materialised lens: read-only, engine-maintained.
-pub struct Materialised;
-
 /// Fluent handle to a named lens on a [`Tau`] engine.
 #[derive(Clone, Copy)]
 pub struct Lens<'a> {
     engine: &'a Tau,
     name: &'a str,
-}
-
-/// Writable handle to a base lens.
-pub type BaseLens<'a> = TypedLens<'a, Base>;
-
-/// Read-only handle to a lazy derived lens.
-pub type DerivedLens<'a> = TypedLens<'a, Derived>;
-
-/// Read-only handle to a materialised lens.
-pub type MaterialisedLens<'a> = TypedLens<'a, Materialised>;
-
-/// A lens handle tagged with its kind. The tag decides which methods exist:
-/// only a [`Base`] handle can write.
-#[derive(Clone, Copy)]
-pub struct TypedLens<'a, Kind> {
-    lens: Lens<'a>,
-    _kind: std::marker::PhantomData<Kind>,
 }
 
 impl<'a> Lens<'a> {
@@ -671,7 +397,41 @@ impl<'a> Lens<'a> {
     /// Build an expression that references this lens.
     #[must_use]
     pub fn expr(&self) -> Expr {
-        crate::expr::lens(self.name)
+        Expr::ident(self.name)
+    }
+
+    /// Rolling minimum of this lens over `[t + rel_start, t + rel_end)`.
+    #[must_use]
+    pub fn min_over(&self, rel_start: Timestamp, rel_end: Timestamp) -> Expr {
+        self.over(AggFunc::Min, rel_start, rel_end)
+    }
+
+    /// Rolling maximum of this lens over `[t + rel_start, t + rel_end)`.
+    #[must_use]
+    pub fn max_over(&self, rel_start: Timestamp, rel_end: Timestamp) -> Expr {
+        self.over(AggFunc::Max, rel_start, rel_end)
+    }
+
+    /// Rolling time-weighted mean of this lens over `[t + rel_start, t + rel_end)`.
+    #[must_use]
+    pub fn avg_over(&self, rel_start: Timestamp, rel_end: Timestamp) -> Expr {
+        self.over(AggFunc::Avg, rel_start, rel_end)
+    }
+
+    /// Rolling sum of this lens over `[t + rel_start, t + rel_end)`.
+    #[must_use]
+    pub fn sum_over(&self, rel_start: Timestamp, rel_end: Timestamp) -> Expr {
+        self.over(AggFunc::Sum, rel_start, rel_end)
+    }
+
+    /// Rolling count of this lens over `[t + rel_start, t + rel_end)`.
+    #[must_use]
+    pub fn count_over(&self, rel_start: Timestamp, rel_end: Timestamp) -> Expr {
+        self.over(AggFunc::Count, rel_start, rel_end)
+    }
+
+    fn over(&self, func: AggFunc, rel_start: Timestamp, rel_end: Timestamp) -> Expr {
+        Expr::agg(func, self.name, rel_start, rel_end)
     }
 
     /// Point lookup at valid time `t`.
@@ -680,7 +440,7 @@ impl<'a> Lens<'a> {
     ///
     /// Returns [`ExecError::UnknownLens`] or [`ExecError::InvalidExpr`].
     pub fn at(&self, t: Timestamp) -> Result<Option<Value>, ExecError> {
-        self.engine.at(self.name, t)
+        self.engine.query.at(self.name, t)
     }
 
     /// Point lookup at valid time `t` as of transaction time `as_of`.
@@ -689,7 +449,7 @@ impl<'a> Lens<'a> {
     ///
     /// Returns [`ExecError::UnknownLens`] for an unknown name.
     pub fn at_as_of(&self, t: Timestamp, as_of: i64) -> Result<Option<Value>, ExecError> {
-        self.engine.at_as_of(self.name, t, as_of)
+        self.engine.query.at_as_of(self.name, t, as_of)
     }
 
     /// Point lookup pinned to one layer id.
@@ -698,7 +458,7 @@ impl<'a> Lens<'a> {
     ///
     /// Returns [`ExecError::UnknownLens`] for an unknown name.
     pub fn at_layer(&self, t: Timestamp, layer_id: u64) -> Result<Option<Value>, ExecError> {
-        self.engine.at_layer(self.name, t, layer_id)
+        self.engine.query.at_layer(self.name, t, layer_id)
     }
 
     /// N-dimensional point lookup.
@@ -711,13 +471,21 @@ impl<'a> Lens<'a> {
         coords: &[Timestamp],
         as_of: Option<i64>,
     ) -> Result<Option<Value>, ExecError> {
-        self.engine.at_nd(self.name, coords, as_of)
+        self.engine.query.at_nd(self.name, coords, as_of)
     }
 
     /// Range query over `[start, end)`.
     #[must_use]
-    pub const fn range(&self, start: Timestamp, end: Timestamp) -> RangeQuery<'_> {
-        self.engine.range(self.name, start, end)
+    pub const fn range(&self, start: Timestamp, end: Timestamp) -> RangeQuery<'a> {
+        RangeQuery {
+            engine: self.engine,
+            lens: self.name,
+            start,
+            end,
+            filter: None,
+            limit: None,
+            offset: None,
+        }
     }
 
     /// N-dimensional range scan.
@@ -731,7 +499,7 @@ impl<'a> Lens<'a> {
         end: Timestamp,
         fixed: &[Timestamp],
     ) -> Result<Vec<(Timestamp, Timestamp, Value)>, ExecError> {
-        self.engine.range_nd(self.name, start, end, fixed)
+        self.engine.query.range_nd(self.name, start, end, fixed)
     }
 
     /// Aggregate over `[start, end)`.
@@ -745,7 +513,7 @@ impl<'a> Lens<'a> {
         end: Timestamp,
         func: AggFunc,
     ) -> Result<Option<Value>, ExecError> {
-        self.engine.reduce(self.name, start, end, func)
+        self.engine.query.reduce(self.name, start, end, func)
     }
 
     /// Minimum value over `[start, end)`.
@@ -802,7 +570,73 @@ impl<'a> Lens<'a> {
         &self,
         range: Option<(Timestamp, Timestamp)>,
     ) -> Result<Vec<LayerInfo>, ExecError> {
-        self.engine.history(self.name, range)
+        self.engine.query.history(self.name, range)
+    }
+
+    /// Append one interval as a new layer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError::UnknownLens`], [`ExecError::InvalidRange`],
+    /// [`ExecError::TypeMismatch`], or a derived-lens rejection:
+    /// [`ExecError::MaterialisedLens`] for a materialised lens,
+    /// [`ExecError::UnknownLens`] for a lazy derived lens.
+    pub fn append(
+        &self,
+        start: Timestamp,
+        end: Timestamp,
+        value: impl Into<Value>,
+    ) -> Result<(), ExecError> {
+        self.engine.db.apply_lens_op(LensOp::Append {
+            name: self.name.into(),
+            taus: vec![(start, end, value.into())],
+        })
+    }
+
+    /// Append several non-overlapping intervals as one layer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError::UnknownLens`], [`ExecError::InvalidRange`],
+    /// [`ExecError::TypeMismatch`], or a derived-lens rejection:
+    /// [`ExecError::MaterialisedLens`] for a materialised lens,
+    /// [`ExecError::UnknownLens`] for a lazy derived lens.
+    pub fn append_batch(&self, taus: Vec<(Timestamp, Timestamp, Value)>) -> Result<(), ExecError> {
+        self.engine.db.apply_lens_op(LensOp::Append {
+            name: self.name.into(),
+            taus,
+        })
+    }
+
+    /// Append N-dimensional orthotopes as one layer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError::UnknownLens`], [`ExecError::InvalidRange`],
+    /// [`ExecError::TypeMismatch`], or a derived-lens rejection:
+    /// [`ExecError::MaterialisedLens`] for a materialised lens,
+    /// [`ExecError::UnknownLens`] for a lazy derived lens.
+    pub fn append_nd(
+        &self,
+        taus: Vec<(Vec<(Timestamp, Timestamp)>, Value)>,
+    ) -> Result<(), ExecError> {
+        self.engine.db.apply_lens_op(LensOp::AppendNd {
+            name: self.name.into(),
+            taus,
+        })
+    }
+
+    /// Bulk-load a CSV file into this lens.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError::Io`], [`ExecError::InvalidRange`]
+    /// or [`ExecError::MaterialisedLens`] when this lens is materialised.
+    pub fn copy_csv(&self, path: impl AsRef<Path>) -> Result<(), ExecError> {
+        self.engine.db.apply_lens_op(LensOp::CopyCsv {
+            name: self.name.into(),
+            path: path.as_ref().to_string_lossy().into_owned(),
+        })
     }
 
     /// Set the time-to-live of this lens.
@@ -811,7 +645,10 @@ impl<'a> Lens<'a> {
     ///
     /// Returns [`ExecError::UnknownLens`] for an unknown name.
     pub fn set_ttl(&self, secs: i64) -> Result<Self, ExecError> {
-        self.engine.set_ttl(self.name, secs)?;
+        self.engine.db.apply_lens_op(LensOp::SetTtl {
+            name: self.name.into(),
+            secs,
+        })?;
         Ok(*self)
     }
 
@@ -821,7 +658,9 @@ impl<'a> Lens<'a> {
     ///
     /// Returns [`ExecError::UnknownLens`] for an unknown name.
     pub fn unset_ttl(&self) -> Result<Self, ExecError> {
-        self.engine.unset_ttl(self.name)?;
+        self.engine.db.apply_lens_op(LensOp::UnsetTtl {
+            name: self.name.into(),
+        })?;
         Ok(*self)
     }
 
@@ -831,7 +670,10 @@ impl<'a> Lens<'a> {
     ///
     /// Returns [`ExecError::UnknownLens`] for an unknown name.
     pub fn set_compact(&self, threshold: usize) -> Result<Self, ExecError> {
-        self.engine.set_compact(self.name, threshold)?;
+        self.engine.db.apply_lens_op(LensOp::SetCompact {
+            name: self.name.into(),
+            threshold,
+        })?;
         Ok(*self)
     }
 
@@ -841,7 +683,9 @@ impl<'a> Lens<'a> {
     ///
     /// Returns [`ExecError::UnknownLens`] for an unknown name.
     pub fn unset_compact(&self) -> Result<Self, ExecError> {
-        self.engine.unset_compact(self.name)?;
+        self.engine.db.apply_lens_op(LensOp::UnsetCompact {
+            name: self.name.into(),
+        })?;
         Ok(*self)
     }
 
@@ -851,162 +695,9 @@ impl<'a> Lens<'a> {
     ///
     /// Returns [`ExecError::UnknownLens`] when the name does not exist.
     pub fn drop(self) -> Result<(), ExecError> {
-        self.engine.drop_lens(self.name)
-    }
-}
-
-impl<Kind> TypedLens<'_, Kind> {
-    /// The inner untagged handle.
-    #[must_use]
-    pub const fn lens(&self) -> Lens<'_> {
-        self.lens
-    }
-
-    /// The lens name.
-    #[must_use]
-    pub const fn name(&self) -> &str {
-        self.lens.name()
-    }
-
-    /// Build an expression that references this lens.
-    #[must_use]
-    pub fn expr(&self) -> Expr {
-        self.lens.expr()
-    }
-
-    /// Point lookup at valid time `t`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ExecError::UnknownLens`] or [`ExecError::InvalidExpr`].
-    pub fn at(&self, t: Timestamp) -> Result<Option<Value>, ExecError> {
-        self.lens.at(t)
-    }
-
-    /// Range query over `[start, end)`.
-    #[must_use]
-    pub const fn range(&self, start: Timestamp, end: Timestamp) -> RangeQuery<'_> {
-        self.lens.range(start, end)
-    }
-
-    /// Aggregate over `[start, end)`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ExecError::InvalidRange`] or [`ExecError::UnknownLens`].
-    pub fn reduce(
-        &self,
-        start: Timestamp,
-        end: Timestamp,
-        func: AggFunc,
-    ) -> Result<Option<Value>, ExecError> {
-        self.lens.reduce(start, end, func)
-    }
-
-    /// Layer history, optionally filtered to layers overlapping `range`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ExecError::UnknownLens`] for an unknown name.
-    pub fn history(
-        &self,
-        range: Option<(Timestamp, Timestamp)>,
-    ) -> Result<Vec<LayerInfo>, ExecError> {
-        self.lens.history(range)
-    }
-
-    /// Drop this lens.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ExecError::UnknownLens`] when the name does not exist.
-    pub fn drop(self) -> Result<(), ExecError> {
-        self.lens.drop()
-    }
-}
-
-impl TypedLens<'_, Base> {
-    /// Append one interval as a new layer.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ExecError::UnknownLens`], [`ExecError::InvalidRange`] or
-    /// [`ExecError::TypeMismatch`].
-    pub fn append(
-        &self,
-        start: Timestamp,
-        end: Timestamp,
-        value: impl Into<Value>,
-    ) -> Result<(), ExecError> {
-        self.lens.engine.append(self.lens.name, start, end, value)
-    }
-
-    /// Append several non-overlapping intervals as one layer.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ExecError::UnknownLens`], [`ExecError::InvalidRange`] or
-    /// [`ExecError::TypeMismatch`].
-    pub fn append_batch(&self, taus: Vec<(Timestamp, Timestamp, Value)>) -> Result<(), ExecError> {
-        self.lens.engine.append_batch(self.lens.name, taus)
-    }
-
-    /// Append N-dimensional orthotopes as one layer.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ExecError::UnknownLens`], [`ExecError::InvalidRange`] or
-    /// [`ExecError::TypeMismatch`].
-    pub fn append_nd(
-        &self,
-        taus: Vec<(Vec<(Timestamp, Timestamp)>, Value)>,
-    ) -> Result<(), ExecError> {
-        self.lens.engine.append_nd(self.lens.name, taus)
-    }
-
-    /// Bulk-load a CSV file into this lens.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ExecError::Io`] or [`ExecError::InvalidRange`].
-    pub fn copy_csv(&self, path: impl AsRef<Path>) -> Result<(), ExecError> {
-        self.lens.engine.copy_csv(self.lens.name, path)
-    }
-}
-
-impl TypedLens<'_, Derived> {
-    /// N-dimensional range scan.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ExecError::InvalidRange`] or [`ExecError::InvalidExpr`].
-    pub fn range_nd(
-        &self,
-        start: Timestamp,
-        end: Timestamp,
-        fixed: &[Timestamp],
-    ) -> Result<Vec<(Timestamp, Timestamp, Value)>, ExecError> {
-        self.lens.range_nd(start, end, fixed)
-    }
-}
-
-impl TypedLens<'_, Materialised> {
-    /// Point lookup as of transaction time `as_of`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ExecError::UnknownLens`] for an unknown name.
-    pub fn at_as_of(&self, t: Timestamp, as_of: i64) -> Result<Option<Value>, ExecError> {
-        self.lens.at_as_of(t, as_of)
-    }
-
-    /// Point lookup pinned to one layer id.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ExecError::UnknownLens`] for an unknown name.
-    pub fn at_layer(&self, t: Timestamp, layer_id: u64) -> Result<Option<Value>, ExecError> {
-        self.lens.at_layer(t, layer_id)
+        self.engine.db.apply_lens_op(LensOp::DropLens {
+            name: self.name.into(),
+        })
     }
 }
 
@@ -1117,7 +808,7 @@ mod tests {
     #[hegel::test]
     fn pbt_engine_append_matches_newest_wins_reference(tc: TestCase) {
         let engine = Tau::in_memory();
-        engine.create_lens("x", Type::Int).unwrap();
+        let x = engine.create_lens("x", Type::Int).unwrap();
         let mut all: Vec<(i64, i64, i64)> = Vec::new();
         let rounds = tc.draw(gs::integers::<usize>().min_value(1).max_value(4));
         for _ in 0..rounds {
@@ -1125,18 +816,16 @@ mod tests {
             for &(s, e, v) in &batch {
                 all.push((s, e, v));
             }
-            engine
-                .append_batch(
-                    "x",
-                    batch
-                        .into_iter()
-                        .map(|(s, e, v)| (s, e, Value::Int(v)))
-                        .collect(),
-                )
-                .unwrap();
+            x.append_batch(
+                batch
+                    .into_iter()
+                    .map(|(s, e, v)| (s, e, Value::Int(v)))
+                    .collect(),
+            )
+            .unwrap();
             let probe = tc.draw(gs::integers::<i64>().min_value(-5).max_value(500));
             assert_eq!(
-                engine.at("x", probe).unwrap().map(|v| match v {
+                x.at(probe).unwrap().map(|v| match v {
                     Value::Int(i) => i,
                     _ => i64::MIN,
                 }),
@@ -1148,7 +837,7 @@ mod tests {
     #[hegel::test]
     fn pbt_engine_as_of_sees_the_past_belief(tc: TestCase) {
         let engine = Tau::in_memory();
-        engine.create_lens("px", Type::Float).unwrap();
+        let px = engine.create_lens("px", Type::Float).unwrap();
         let start = tc.draw(gs::integers::<i64>().min_value(0).max_value(50));
         let width = tc.draw(gs::integers::<i64>().min_value(1).max_value(50));
         let end = start.saturating_add(width);
@@ -1161,16 +850,13 @@ mod tests {
         );
 
         engine.clock().set_fixed_now_ms(1_000);
-        engine.append("px", start, end, old).unwrap();
+        px.append(start, end, old).unwrap();
         engine.clock().set_fixed_now_ms(2_000);
-        engine.append("px", start, end, new).unwrap();
+        px.append(start, end, new).unwrap();
 
-        assert_eq!(engine.at("px", probe).unwrap(), Some(Value::Float(new)));
-        assert_eq!(
-            engine.at_as_of("px", probe, 1_500).unwrap(),
-            Some(Value::Float(old))
-        );
-        assert_eq!(engine.at_as_of("px", probe, 999).unwrap(), None);
+        assert_eq!(px.at(probe).unwrap(), Some(Value::Float(new)));
+        assert_eq!(px.at_as_of(probe, 1_500).unwrap(), Some(Value::Float(old)));
+        assert_eq!(px.at_as_of(probe, 999).unwrap(), None);
         engine.clock().clear_fixed();
     }
 
@@ -1178,22 +864,20 @@ mod tests {
     fn pbt_engine_derived_equals_materialised(tc: TestCase) {
         let engine = Tau::in_memory();
         let taus = tc.draw(taus_gen().filter(|v| !v.is_empty()));
-        engine.create_lens("src", Type::Int).unwrap();
-        engine
-            .append_batch(
-                "src",
-                taus.iter()
-                    .map(|&(s, e, v)| (s, e, Value::Int(v)))
-                    .collect(),
-            )
-            .unwrap();
-        let expr = crate::expr::lens("src") * 2i64;
+        let src = engine.create_lens("src", Type::Int).unwrap();
+        src.append_batch(
+            taus.iter()
+                .map(|&(s, e, v)| (s, e, Value::Int(v)))
+                .collect(),
+        )
+        .unwrap();
+        let expr = src.expr() * 2i64;
         engine.derive("lazy", expr.clone(), None).unwrap();
         let (lo, hi) = (taus.first().unwrap().0, taus.last().unwrap().1);
         engine.xderive("eager", expr, Some((lo, hi))).unwrap();
         for t in lo..hi {
-            let lazy = engine.at("lazy", t).unwrap();
-            let eager = engine.at("eager", t).unwrap();
+            let lazy = engine.lens("lazy").at(t).unwrap();
+            let eager = engine.lens("eager").at(t).unwrap();
             assert_eq!(lazy, eager, "at t={t}");
         }
     }
@@ -1201,13 +885,13 @@ mod tests {
     #[hegel::test]
     fn pbt_engine_transaction_commits_all_or_nothing(tc: TestCase) {
         let engine = Tau::in_memory();
-        engine.create_lens("x", Type::Int).unwrap();
+        let x = engine.create_lens("x", Type::Int).unwrap();
         let commit = tc.draw(gs::booleans());
         let a = tc.draw(gs::integers::<i64>());
         let b = tc.draw(gs::integers::<i64>());
-        let result = engine.transaction(|e| {
-            e.append("x", 0, 10, a)?;
-            e.append("x", 10, 20, b)?;
+        let result = engine.transaction(|_| {
+            x.append(0, 10, a)?;
+            x.append(10, 20, b)?;
             if commit {
                 Ok(())
             } else {
@@ -1216,12 +900,12 @@ mod tests {
         });
         if commit {
             assert!(result.is_ok());
-            assert_eq!(engine.at("x", 5).unwrap(), Some(Value::Int(a)));
-            assert_eq!(engine.at("x", 15).unwrap(), Some(Value::Int(b)));
+            assert_eq!(x.at(5).unwrap(), Some(Value::Int(a)));
+            assert_eq!(x.at(15).unwrap(), Some(Value::Int(b)));
         } else {
             assert!(result.is_err());
-            assert_eq!(engine.at("x", 5).unwrap(), None);
-            assert_eq!(engine.at("x", 15).unwrap(), None);
+            assert_eq!(x.at(5).unwrap(), None);
+            assert_eq!(x.at(15).unwrap(), None);
         }
     }
 
@@ -1229,21 +913,19 @@ mod tests {
     fn pbt_engine_range_matches_point_lookups(tc: TestCase) {
         let engine = Tau::in_memory();
         let taus = tc.draw(taus_gen().filter(|v| !v.is_empty()));
-        engine.create_lens("x", Type::Int).unwrap();
-        engine
-            .append_batch(
-                "x",
-                taus.iter()
-                    .map(|&(s, e, v)| (s, e, Value::Int(v)))
-                    .collect(),
-            )
-            .unwrap();
+        let x = engine.create_lens("x", Type::Int).unwrap();
+        x.append_batch(
+            taus.iter()
+                .map(|&(s, e, v)| (s, e, Value::Int(v)))
+                .collect(),
+        )
+        .unwrap();
         let start = tc.draw(gs::integers::<i64>().min_value(0).max_value(50));
         let end = start.saturating_add(tc.draw(gs::integers::<i64>().min_value(1).max_value(100)));
-        let segments = engine.range("x", start, end).collect().unwrap();
+        let segments = x.range(start, end).collect().unwrap();
         for (s, e, v) in segments {
             assert!(start <= s && s < e && e <= end, "segment in range");
-            assert_eq!(engine.at("x", s).unwrap(), Some(v));
+            assert_eq!(x.at(s).unwrap(), Some(v));
         }
     }
 
@@ -1251,15 +933,13 @@ mod tests {
     fn pbt_engine_backup_and_restore_preserve_reads(tc: TestCase) {
         let engine = Tau::in_memory();
         let taus = tc.draw(taus_gen().filter(|v| !v.is_empty()));
-        engine.create_lens("x", Type::Int).unwrap();
-        engine
-            .append_batch(
-                "x",
-                taus.iter()
-                    .map(|&(s, e, v)| (s, e, Value::Int(v)))
-                    .collect(),
-            )
-            .unwrap();
+        let x = engine.create_lens("x", Type::Int).unwrap();
+        x.append_batch(
+            taus.iter()
+                .map(|&(s, e, v)| (s, e, Value::Int(v)))
+                .collect(),
+        )
+        .unwrap();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("backup.wal");
         engine.backup("default", &path).unwrap();
@@ -1268,35 +948,32 @@ mod tests {
         restored.restore("copy", &path).unwrap();
         restored.use_database("copy").unwrap();
         let probe = tc.draw(gs::integers::<i64>().min_value(-5).max_value(500));
-        assert_eq!(
-            restored.at("x", probe).unwrap(),
-            engine.at("x", probe).unwrap()
-        );
+        assert_eq!(restored.lens("x").at(probe).unwrap(), x.at(probe).unwrap());
     }
 
     #[hegel::test]
     fn pbt_engine_wal_fault_leaves_memory_untouched(tc: TestCase) {
         let dir = tempfile::tempdir().unwrap();
         let engine = Tau::open_wal(dir.path().join("tau.wal")).unwrap();
-        engine.create_lens("x", Type::Int).unwrap();
+        let x = engine.create_lens("x", Type::Int).unwrap();
         let v = tc.draw(gs::integers::<i64>());
         engine.faults().arm_wal_write_failure(1);
-        assert!(engine.append("x", 0, 10, v).is_err());
+        assert!(x.append(0, 10, v).is_err());
         assert_eq!(
-            engine.at("x", 5).unwrap(),
+            x.at(5).unwrap(),
             None,
             "failed WAL write must not reach the store"
         );
-        engine.append("x", 0, 10, v).unwrap();
-        assert_eq!(engine.at("x", 5).unwrap(), Some(Value::Int(v)));
+        x.append(0, 10, v).unwrap();
+        assert_eq!(x.at(5).unwrap(), Some(Value::Int(v)));
     }
 
     #[hegel::test]
     fn pbt_engine_type_mismatch_is_rejected(tc: TestCase) {
         let engine = Tau::in_memory();
-        engine.create_lens("s", Type::Str).unwrap();
+        let s = engine.create_lens("s", Type::Str).unwrap();
         let v = tc.draw(gs::integers::<i64>());
-        let result = engine.append("s", 0, 10, v);
+        let result = s.append(0, 10, v);
         assert!(matches!(result, Err(ExecError::TypeMismatch { .. })));
     }
 }

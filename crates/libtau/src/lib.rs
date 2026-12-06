@@ -17,11 +17,8 @@ pub mod value;
 pub mod verus;
 
 pub use clock::Clock;
-pub use engine::{
-    Base, BaseLens, Derived, DerivedLens, Lens, Materialised, MaterialisedLens, RangeQuery, Tau,
-    TypedLens,
-};
-pub use expr::{AggFunc, BinOp, Expr, Type, UnOp, agg, avg, count, lens, lit, max, min, sum};
+pub use engine::{Lens, RangeQuery, Tau};
+pub use expr::{AggFunc, BinOp, Expr, Type, UnOp};
 pub use model::{Layer, LayerId, Timestamp};
 pub use services::db::{Database, ExecError, LayerInfo, StorageBackend};
 pub use services::store::{COMPACT_THRESHOLD, Codec, FaultInjector, InMemory, Sstable, Wal};
