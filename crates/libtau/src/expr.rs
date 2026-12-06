@@ -1,13 +1,14 @@
 //! Composable temporal expressions, types, and aggregate functions.
 //!
-//! Expressions are built directly in Rust (or via `pytau` Python operator
-//! composition) without a text SQL parser:
+//! An expression is built from a lens handle, never from a name string:
 //!
 //! ```
-//! use libtau::expr::{avg, lens};
+//! use libtau::{Tau, Type};
 //!
-//! let fahrenheit = lens("temp") * 1.8 + 32.0;
-//! let hot = lens("temp").gt(25.0).and(avg("temp", -3600, 0).gt(20.0));
+//! let engine = Tau::in_memory();
+//! let temp = engine.create_lens("temp", Type::Float).unwrap();
+//! let fahrenheit = temp.expr() * 1.8 + 32.0;
+//! let hot = temp.expr().gt(25.0).and(temp.avg_over(-3600, 0).gt(20.0));
 //! ```
 
 use std::fmt;
@@ -143,52 +144,30 @@ pub enum Expr {
     },
 }
 
-/// Reference another lens by name inside an expression.
-pub fn lens(name: impl Into<String>) -> Expr {
-    Expr::Ident(name.into())
-}
-
-/// Wrap a constant value as an expression.
-pub fn lit(v: impl Into<Value>) -> Expr {
-    Expr::Lit(v.into())
-}
-
-/// Aggregate `lens` over `[t + rel_start, t + rel_end)` relative to evaluation time `t`.
-pub fn agg(
-    func: AggFunc,
-    lens: impl Into<String>,
-    rel_start: Timestamp,
-    rel_end: Timestamp,
-) -> Expr {
-    Expr::Agg {
-        func,
-        lens: lens.into(),
-        rel_start,
-        rel_end,
-    }
-}
-
-pub fn min(lens: impl Into<String>, rel_start: Timestamp, rel_end: Timestamp) -> Expr {
-    agg(AggFunc::Min, lens, rel_start, rel_end)
-}
-
-pub fn max(lens: impl Into<String>, rel_start: Timestamp, rel_end: Timestamp) -> Expr {
-    agg(AggFunc::Max, lens, rel_start, rel_end)
-}
-
-pub fn avg(lens: impl Into<String>, rel_start: Timestamp, rel_end: Timestamp) -> Expr {
-    agg(AggFunc::Avg, lens, rel_start, rel_end)
-}
-
-pub fn sum(lens: impl Into<String>, rel_start: Timestamp, rel_end: Timestamp) -> Expr {
-    agg(AggFunc::Sum, lens, rel_start, rel_end)
-}
-
-pub fn count(lens: impl Into<String>, rel_start: Timestamp, rel_end: Timestamp) -> Expr {
-    agg(AggFunc::Count, lens, rel_start, rel_end)
-}
-
 impl Expr {
+    /// Reference the lens called `name` inside an expression.
+    #[must_use]
+    pub fn ident(name: impl Into<String>) -> Self {
+        Self::Ident(name.into())
+    }
+
+    /// Aggregate the lens called `lens` over `[t + rel_start, t + rel_end)`
+    /// relative to the evaluation time `t`.
+    #[must_use]
+    pub fn agg(
+        func: AggFunc,
+        lens: impl Into<String>,
+        rel_start: Timestamp,
+        rel_end: Timestamp,
+    ) -> Self {
+        Self::Agg {
+            func,
+            lens: lens.into(),
+            rel_start,
+            rel_end,
+        }
+    }
+
     pub fn binary(op: BinOp, lhs: impl Into<Self>, rhs: impl Into<Self>) -> Self {
         Self::Binary {
             op,

@@ -21,11 +21,11 @@ and refresh when a source lens is corrected.
 use libtau::{Tau, Type};
 
 let engine = Tau::in_memory();
-let temp = engine.create_lens("temp", Type::Float)?;   // a writable Base handle
+let temp = engine.create_lens("temp", Type::Float)?;   // a base lens handle
 temp.append(0, 3600, 18.5)?;
 let value = temp.at(1800)?;
 
-let fahrenheit = engine.derive("fahrenheit", libtau::lens("temp") * 1.8 + 32.0, None)?;
+let fahrenheit = engine.derive("fahrenheit", temp.expr() * 1.8 + 32.0, None)?;
 ```
 
 Backends come from the constructors: `Tau::new` and `Tau::with_threshold`
@@ -35,12 +35,12 @@ per-database WAL). Performance levers: `set_wal_fsync_each(false)` with a
 periodic `flush_wal()` for group commit, and `set_wal_max_bytes(n)` to bound WAL
 growth.
 
-## Typed lens handles
+## Lens handles
 
-`create_lens` returns a `BaseLens`, and only a base handle has `append`,
-`append_batch`, `append_nd` and `copy_csv`. `derive` returns a `DerivedLens`,
-and `xderive` returns a `MaterialisedLens`. The compiler rejects a write
-through a derived or materialised handle.
+`create_lens`, `create_lens_nd`, `derive` and `xderive` all return the same
+`Lens` handle. A base handle reads and writes. A derived handle reads, and a
+write returns an error at runtime (`MaterialisedLens` for a materialised lens,
+`UnknownLens` for a lazy derived lens).
 
 ## Cargo features
 
