@@ -22,11 +22,18 @@
 //! <crc32> <layer_id> <written_at_ms> <lens_name> <start0>:<end0>:<value0> …
 //! ```
 //!
-//! The CRC32 covers everything after the checksum field itself.
+//! The CRC32 covers everything after the checksum field itself. One record is
+//! emitted with a single `write_all`, so a partial (torn) write can never be
+//! concatenated onto by a later record: any write, flush or sync failure
+//! poisons the WAL and every later append fails until reopen.
+//!
+//! Rotations archive the live file as `<path>.<unix_nanos>.<counter>`. If a
+//! crash leaves no live file, `Wal::open` restores the newest archive.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(test)]
@@ -68,6 +75,7 @@ fn checksum_str(data: &str) -> u32 {
     crc32::crc32(data.as_bytes())
 }
 
+#[cfg(test)]
 fn write_u32(w: &mut impl io::Write, n: u32) -> io::Result<()> {
     let mut digits = [0u8; 10];
     let mut count = 0usize;
@@ -144,28 +152,39 @@ fn encode_tau_token<V: Codec>(coords: &[(Timestamp, Timestamp)], v: &V) -> Strin
     tok
 }
 
-/// Decode one tau token (both forms of [`encode_tau_token`]).
+/// Decode one tau token (both forms of [`encode_tau_token`]). Extra fields
+/// after the value are rejected: a corrupt token must never decode into
+/// plausible wrong values.
 fn decode_tau_token<V: Codec>(tok: &str) -> Option<(Vec<(Timestamp, Timestamp)>, V)> {
-    if let Some(rest) = tok.strip_prefix('N') {
-        let (k_str, rest) = rest.split_once(':')?;
+    let parts: Vec<&str> = tok.split(':').collect();
+    if let Some(k_str) = parts.first().copied().and_then(|p| p.strip_prefix('N')) {
         let k: usize = k_str.parse().ok()?;
         if k < 2 {
             return None;
         }
-        let mut parts = rest.splitn(k.saturating_mul(2).saturating_add(1), ':');
-        let mut coords = Vec::with_capacity(k);
-        for _ in 0..k {
-            let lo: Timestamp = parts.next()?.parse().ok()?;
-            let hi: Timestamp = parts.next()?.parse().ok()?;
-            coords.push((lo, hi));
+        // Exactly the `N<k>` prefix, 2*k coordinates and the value: trailing
+        // junk is a format error, not a field to discard.
+        let needed = k.checked_mul(2)?.checked_add(2)?;
+        if parts.len() != needed {
+            return None;
         }
-        let v = V::decode(parts.next()?)?;
+        let mut coords = Vec::with_capacity(k);
+        let mut i = 1usize;
+        for _ in 0..k {
+            let lo: Timestamp = parts.get(i)?.parse().ok()?;
+            let hi: Timestamp = parts.get(i.checked_add(1)?)?.parse().ok()?;
+            coords.push((lo, hi));
+            i = i.checked_add(2)?;
+        }
+        let v = V::decode(parts.get(i)?)?;
         return Some((coords, v));
     }
-    let mut parts = tok.splitn(3, ':');
-    let s: Timestamp = parts.next()?.parse().ok()?;
-    let e: Timestamp = parts.next()?.parse().ok()?;
-    let v = V::decode(parts.next()?)?;
+    if parts.len() != 3 {
+        return None;
+    }
+    let s: Timestamp = parts.first()?.parse().ok()?;
+    let e: Timestamp = parts.get(1)?.parse().ok()?;
+    let v = V::decode(parts.get(2)?)?;
     Some((vec![(s, e)], v))
 }
 
@@ -247,9 +266,53 @@ pub struct Wal {
     writer: BufWriter<File>,
     path: PathBuf,
     fsync_each: bool,
+    /// Set when a write, flush or sync inside an append failed. A partially
+    /// written (torn) record may sit in the file, so no later append may
+    /// concatenate onto it: every append fails until the WAL is reopened.
+    poisoned: bool,
     scratch: String,
     max_bytes: Option<u64>,
     injector: Option<std::sync::Arc<super::FaultInjector>>,
+}
+
+/// Find the newest archive (`<path>.<suffix>`) for a live WAL path.
+/// Suffixes are `<unix_nanos>.<rotate counter>` (older logs used `<unix_ms>`),
+/// so numeric comparison picks the latest. Rotation scratch (`.tmp`) files
+/// are never archives.
+fn newest_archive(path: &Path) -> Option<PathBuf> {
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let prefix = format!("{}.", path.file_name()?.to_string_lossy());
+    let mut newest: Option<(Vec<u64>, PathBuf)> = None;
+    for entry in fs::read_dir(dir).ok()?.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let Some(suffix) = name.strip_prefix(&prefix) else {
+            continue;
+        };
+        if suffix == "tmp" {
+            continue;
+        }
+        let Some(key): Option<Vec<u64>> = suffix.split('.').map(|p| p.parse().ok()).collect()
+        else {
+            continue;
+        };
+        if newest.as_ref().is_none_or(|(k, _)| key > *k) {
+            newest = Some((key, entry.path()));
+        }
+    }
+    newest.map(|(_, p)| p)
+}
+
+/// fsync the directory holding `path` so a rename of `path` is itself durable.
+fn sync_parent_dir(path: &Path) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    File::open(parent)?.sync_data()
 }
 
 impl Wal {
@@ -271,11 +334,20 @@ impl Wal {
     /// Returns the I/O error when the file cannot be opened or created.
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
         let path = path.as_ref().to_path_buf();
+        if !path.exists()
+            && let Some(archive) = newest_archive(&path)
+        {
+            // Self-heal: a rotation interrupted between its two renames
+            // leaves no live file. Restore the newest archive so replay sees
+            // the last fully rotated state instead of an empty log.
+            fs::copy(&archive, &path)?;
+        }
         let file = OpenOptions::new().create(true).append(true).open(&path)?;
         Ok(Self {
             writer: BufWriter::with_capacity(256 * 1024, file),
             path,
             fsync_each: true,
+            poisoned: false,
             scratch: String::with_capacity(256),
             max_bytes: None,
             injector: None,
@@ -315,16 +387,46 @@ impl Wal {
         if self.fsync_each { self.sync() } else { Ok(()) }
     }
 
+    /// Fail fast when a previous append tore a record.
+    fn ensure_healthy(&self) -> io::Result<()> {
+        if self.poisoned {
+            Err(io::Error::other("WAL is poisoned by a failed flush"))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Any failure while emitting or syncing a record poisons the WAL: the
+    /// file may hold a half-written line, and a later append would splice a
+    /// fresh record onto it. Only a reopen (or a successful rotate) clears
+    /// the flag.
+    const fn poison_on_err(&mut self, r: io::Result<()>) -> io::Result<()> {
+        if r.is_err() {
+            self.poisoned = true;
+        }
+        r
+    }
+
     /// Write one entry to disk, syncing if `fsync_each` is enabled.
+    ///
+    /// The complete record (checksum, payload, newline) is one `write_all`,
+    /// so a torn write can never be extended by a later record.
     ///
     /// # Errors
     ///
-    /// Returns the I/O error of the write or the sync, and the error of an
-    /// armed fault injector.
+    /// Returns the I/O error of the write or the sync, the error of an
+    /// armed fault injector, and a poison error when an earlier append
+    /// already failed.
     pub fn append<V: Codec>(&mut self, entry: &WalEntry<V>) -> io::Result<()> {
+        self.ensure_healthy()?;
         self.check_write_fault()?;
-        write_data_line(&mut self.writer, entry)?;
-        self.maybe_sync()
+        let mut line = entry.serialise();
+        line.push('\n');
+        let r = self
+            .writer
+            .write_all(line.as_bytes())
+            .and_then(|()| self.maybe_sync());
+        self.poison_on_err(r)
     }
 
     /// Fast path: serialise a [`Layer`] directly into the WAL without
@@ -341,6 +443,7 @@ impl Wal {
     ) -> io::Result<()> {
         use std::fmt::Write as _;
 
+        self.ensure_healthy()?;
         self.check_write_fault()?;
 
         self.scratch.clear();
@@ -362,11 +465,15 @@ impl Wal {
             tau.value.encode_into(&mut self.scratch);
         }
         let checksum = checksum_str(&self.scratch);
-        write_u32(&mut self.writer, checksum)?;
-        self.writer.write_all(b" ")?;
-        self.writer.write_all(self.scratch.as_bytes())?;
-        self.writer.write_all(b"\n")?;
-        self.maybe_sync()
+        let payload = std::mem::take(&mut self.scratch);
+        // Fold the checksum prefix and trailing newline into the same buffer
+        // so one write_all emits the whole record.
+        let _ = writeln!(&mut self.scratch, "{checksum} {payload}");
+        let r = self
+            .writer
+            .write_all(self.scratch.as_bytes())
+            .and_then(|()| self.maybe_sync());
+        self.poison_on_err(r)
     }
 
     /// Replay every persisted entry into `store` in write order.
@@ -428,18 +535,28 @@ impl Wal {
     /// Returns the I/O error of the write or the sync, and the error of an
     /// armed fault injector.
     pub fn append_schema(&mut self, op_text: &str) -> io::Result<()> {
+        use std::fmt::Write as _;
+        self.ensure_healthy()?;
         self.check_write_fault()?;
         let ck = checksum_str(op_text);
-        writeln!(self.writer, "S:{ck} {op_text}")?;
-        self.maybe_sync()
+        self.scratch.clear();
+        // One write_all for the complete record, like the data path.
+        let _ = writeln!(&mut self.scratch, "S:{ck} {op_text}");
+        let r = self
+            .writer
+            .write_all(self.scratch.as_bytes())
+            .and_then(|()| self.maybe_sync());
+        self.poison_on_err(r)
     }
 
-    /// Return the raw `S:` lines as they appear in the WAL file.
+    /// Return the raw `S:` lines as they appear in the WAL file. Flushes the
+    /// buffered writer first so lines still sitting in it are not missed.
     ///
     /// # Errors
     ///
-    /// Returns the I/O error of reading the log.
-    pub fn raw_schema_lines(&self) -> io::Result<Vec<String>> {
+    /// Returns the I/O error of the flush or of reading the log.
+    pub fn raw_schema_lines(&mut self) -> io::Result<Vec<String>> {
+        self.writer.flush()?;
         let file = File::open(&self.path)?;
         let reader = BufReader::new(file);
         let mut lines = Vec::new();
@@ -473,17 +590,23 @@ impl Wal {
         Ok(stmts)
     }
 
-    /// Rotate the WAL: archive the current file to `<path>.<unix_ms>`, then
-    /// write a fresh file containing `raw_schema_lines` followed by `entries`.
+    /// Rotate the WAL: write the new log (`raw_schema_lines` plus `entries`)
+    /// to a scratch file, fsync it, rename the live file to a unique archive
+    /// name, rename the scratch file into place, then fsync the parent
+    /// directory. A crash at any point leaves either the old or the new live
+    /// file on disk, never a half-written one; the directory fsync makes the
+    /// renames themselves durable.
     ///
     /// # Errors
     ///
-    /// Returns the I/O error of the flush, the write, the sync or the rename.
+    /// Returns the I/O error of the flush, the write, the sync, the rename or
+    /// the directory sync.
     pub fn rotate<V: Codec>(
         &mut self,
         raw_schema_lines: &[String],
         entries: &[WalEntry<V>],
     ) -> io::Result<()> {
+        self.ensure_healthy()?;
         self.writer.flush()?;
 
         let tmp = PathBuf::from(format!("{}.tmp", self.path.display()));
@@ -500,17 +623,29 @@ impl Wal {
             writer.get_ref().sync_data()?;
         }
 
-        let ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis();
-        let archive = PathBuf::from(format!("{}.{ts}", self.path.display()));
+        let archive = self.next_archive_path();
         fs::rename(&self.path, &archive)?;
         fs::rename(&tmp, &self.path)?;
+        sync_parent_dir(&self.path)?;
 
         let file = OpenOptions::new().append(true).open(&self.path)?;
         self.writer = BufWriter::with_capacity(256 * 1024, file);
+        // The fresh file handle is a reopen: any earlier poison is void.
+        self.poisoned = false;
         Ok(())
+    }
+
+    /// Unique archive name: `<path>.<unix_nanos>.<counter>`. Nanosecond
+    /// resolution plus a process-wide rotate counter mean two rotations in
+    /// the same millisecond never overwrite each other's archive.
+    fn next_archive_path(&self) -> PathBuf {
+        static ROTATE_COUNTER: AtomicU64 = AtomicU64::new(0);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let seq = ROTATE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        PathBuf::from(format!("{}.{}.{}", self.path.display(), nanos, seq))
     }
 
     /// Return the set of layer IDs present as data entries in the WAL.
@@ -538,6 +673,12 @@ impl Wal {
             }
         }
         Ok(ids)
+    }
+
+    /// Test-only: mark the WAL poisoned without a real I/O failure.
+    #[cfg(test)]
+    const fn poison_for_test(&mut self) {
+        self.poisoned = true;
     }
 }
 
@@ -572,35 +713,61 @@ mod tests {
                 .max_value(10_000)
                 .flat_map(move |layer_id| {
                     let name = name.clone();
-                    gs::vecs(
-                        gs::integers::<i64>()
-                            .min_value(1)
-                            .max_value(50)
-                            .flat_map(|width| {
-                                gs::integers::<i64>().min_value(0).max_value(20).flat_map(
-                                    move |gap| gs::integers::<i64>().map(move |v| (width, gap, v)),
-                                )
-                            }),
-                    )
-                    .max_size(8)
-                    .map(move |specs| {
-                        let mut taus = Vec::with_capacity(specs.len());
-                        let mut cursor: i64 = 0;
-                        for (width, gap, v) in specs {
-                            let s = cursor.saturating_add(gap);
-                            let e = s.saturating_add(width);
-                            taus.push((vec![(s, e)], v));
-                            cursor = e;
-                        }
-                        WalEntry::<i64> {
-                            layer_id,
-                            written_at: 0,
-                            lens: name.clone(),
-                            taus,
-                        }
-                    })
+                    // Arity 1-4: 1-D keeps `lo:hi:v`, N-D uses the `N<k>` form.
+                    gs::integers::<u8>()
+                        .min_value(1)
+                        .max_value(4)
+                        .flat_map(move |arity| {
+                            let name = name.clone();
+                            gs::vecs(gs::integers::<i64>().min_value(1).max_value(50).flat_map(
+                                |width| {
+                                    gs::integers::<i64>().min_value(0).max_value(20).flat_map(
+                                        move |gap| {
+                                            gs::integers::<i64>().map(move |v| (width, gap, v))
+                                        },
+                                    )
+                                },
+                            ))
+                            .max_size(8)
+                            .map(move |specs| {
+                                // Fixed per-entry values on axes 1..: taus
+                                // differ on valid time, so try_new_nd_at
+                                // accepts them.
+                                let extra: Vec<(i64, i64)> = (1..arity)
+                                    .map(|a| (i64::from(a), i64::from(a).saturating_add(1)))
+                                    .collect();
+                                let mut taus = Vec::with_capacity(specs.len());
+                                let mut cursor: i64 = 0;
+                                for (width, gap, v) in specs {
+                                    let s = cursor.saturating_add(gap);
+                                    let e = s.saturating_add(width);
+                                    let mut coords = vec![(s, e)];
+                                    coords.extend(extra.iter().copied());
+                                    taus.push((coords, v));
+                                    cursor = e;
+                                }
+                                WalEntry::<i64> {
+                                    layer_id,
+                                    written_at: 0,
+                                    lens: name.clone(),
+                                    taus,
+                                }
+                            })
+                        })
                 })
         })
+    }
+
+    /// Rebuild a replayable [`Layer`] from a generated entry, or `None` when
+    /// the entry holds no taus.
+    fn entry_layer(entry: &WalEntry<i64>) -> Option<Layer<i64>> {
+        let taus: Option<Vec<Tau<i64>>> = entry
+            .taus
+            .iter()
+            .map(|(c, v)| Tau::try_new_nd(c, *v))
+            .collect();
+        let taus = taus?;
+        Layer::try_new_nd_at(entry.layer_id, taus, entry.written_at)
     }
 
     #[hegel::test]
@@ -612,12 +779,17 @@ mod tests {
     }
 
     #[hegel::test]
-    fn pbt_entry_serialise_starts_with_checksum_digits(tc: TestCase) {
+    fn pbt_entry_checksum_prefix_matches_payload_crc(tc: TestCase) {
         let entry = tc.draw(entry_gen_i64());
         let line = entry.serialise();
-        assert!(
-            line.chars().next().unwrap().is_ascii_digit(),
-            "checksum must be a leading decimal integer: {line:?}"
+        let Some((ck, payload)) = line.split_once(' ') else {
+            panic!("serialised entry must carry a checksum prefix: {line:?}");
+        };
+        let parsed: u32 = ck.parse().expect("checksum prefix must parse as u32");
+        assert_eq!(
+            parsed,
+            checksum_str(payload),
+            "prefix must be the payload CRC"
         );
     }
 
@@ -730,16 +902,9 @@ mod tests {
 
         let mut reference: InMemory<i64> = InMemory::with_threshold(1024);
         for e in &entries {
-            if e.taus.is_empty() {
+            let Some(layer) = entry_layer(e) else {
                 continue;
-            }
-            let layer = Layer::new(
-                e.layer_id,
-                e.taus
-                    .iter()
-                    .map(|(c, v)| Tau::new(c[0].0, c[0].1, *v))
-                    .collect(),
-            );
+            };
             reference.append(&e.lens, layer).unwrap();
         }
 
@@ -820,14 +985,9 @@ mod tests {
 
         let mut reference: InMemory<i64> = InMemory::with_threshold(1024);
         for e in [&good_a, &good_b] {
-            let layer = Layer::new(
-                e.layer_id,
-                e.taus
-                    .iter()
-                    .map(|(c, v)| Tau::new(c[0].0, c[0].1, *v))
-                    .collect(),
-            );
-            reference.append(&e.lens, layer).unwrap();
+            if let Some(layer) = entry_layer(e) {
+                reference.append(&e.lens, layer).unwrap();
+            }
         }
         for e in [&good_a, &good_b] {
             if let Some((c, _)) = e.taus.first() {
@@ -896,17 +1056,9 @@ mod tests {
 
         let mut reference: InMemory<i64> = InMemory::with_threshold(1024);
         for e in &initial {
-            if e.taus.is_empty() {
-                continue;
+            if let Some(layer) = entry_layer(e) {
+                reference.append(&e.lens, layer).unwrap();
             }
-            let layer = Layer::new(
-                e.layer_id,
-                e.taus
-                    .iter()
-                    .map(|(c, v)| Tau::new(c[0].0, c[0].1, *v))
-                    .collect(),
-            );
-            reference.append(&e.lens, layer).unwrap();
         }
 
         for e in &initial {
@@ -951,5 +1103,132 @@ mod tests {
         let expected: std::collections::HashSet<u64> =
             live_entries.iter().map(|e| e.layer_id).collect();
         assert_eq!(ids, expected);
+    }
+
+    #[hegel::test]
+    fn pbt_nd_token_with_trailing_fields_is_rejected(tc: TestCase) {
+        let arity = tc.draw(gs::integers::<usize>().min_value(2).max_value(4));
+        let coords: Vec<(i64, i64)> = (0..arity)
+            .map(|a| {
+                let lo = i64::try_from(a).unwrap_or(0);
+                (lo, lo.saturating_add(1))
+            })
+            .collect();
+        let value = tc.draw(gs::integers::<i64>());
+        let tok = encode_tau_token(&coords, &value);
+        let junk = tc.draw(gs::integers::<i64>().min_value(0).max_value(99));
+        let corrupt = format!("{tok}:{junk}");
+        assert!(
+            decode_tau_token::<i64>(&corrupt).is_none(),
+            "trailing fields after an N-D value must be rejected: {corrupt:?}"
+        );
+        let corrupt_1d = format!("0:10:{value}:{junk}");
+        assert!(
+            decode_tau_token::<i64>(&corrupt_1d).is_none(),
+            "trailing fields after a 1-D value must be rejected: {corrupt_1d:?}"
+        );
+    }
+
+    #[hegel::test]
+    fn pbt_wal_append_layer_nd_fast_path_replays(tc: TestCase) {
+        let entry = tc.draw(entry_gen_i64().filter(|e| !e.taus.is_empty()));
+        let Some(layer) = entry_layer(&entry) else {
+            return;
+        };
+        let tmp = NamedTempFile::new().unwrap();
+        {
+            let mut wal = Wal::open(tmp.path()).unwrap();
+            wal.append_layer(&entry.lens, &layer).unwrap();
+        }
+        let mut store: InMemory<i64> = InMemory::with_threshold(1024);
+        Wal::open(tmp.path()).unwrap().replay(&mut store).unwrap();
+        let Some((c, v)) = entry.taus.first() else {
+            return;
+        };
+        assert_eq!(
+            store.at(&entry.lens, c[0].0),
+            Some(*v),
+            "replay must reconstruct the N-D layer"
+        );
+    }
+
+    #[hegel::test]
+    fn pbt_wal_rotate_twice_in_same_millisecond_keeps_both_archives(tc: TestCase) {
+        let a = tc.draw(entry_gen_i64().filter(|e| !e.taus.is_empty()));
+        let b = tc.draw(entry_gen_i64().filter(|e| !e.taus.is_empty()));
+        let dir = tempfile::tempdir().unwrap();
+        let wal_path = dir.path().join("t.wal");
+        let mut wal = Wal::open(&wal_path).unwrap();
+        wal.append(&a).unwrap();
+        let lines = wal.raw_schema_lines().unwrap();
+        wal.rotate::<i64>(&lines, &[]).unwrap();
+        wal.append(&b).unwrap();
+        let lines = wal.raw_schema_lines().unwrap();
+        wal.rotate::<i64>(&lines, &[]).unwrap();
+
+        let archives: Vec<String> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(std::result::Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("t.wal.") && n != "t.wal.tmp")
+            .collect();
+        assert_eq!(
+            archives.len(),
+            2,
+            "two rotations in the same millisecond must keep both archives: {archives:?}"
+        );
+    }
+
+    #[hegel::test]
+    fn pbt_wal_open_recovers_live_file_from_newest_archive(tc: TestCase) {
+        let older = tc.draw(entry_gen_i64().filter(|e| !e.taus.is_empty()));
+        let newer = tc.draw(entry_gen_i64().filter(|e| !e.taus.is_empty()));
+        let dir = tempfile::tempdir().unwrap();
+        let wal_path = dir.path().join("t.wal");
+        {
+            let mut wal = Wal::open(&wal_path).unwrap();
+            wal.append(&older).unwrap();
+            let lines = wal.raw_schema_lines().unwrap();
+            wal.rotate::<i64>(&lines, &[]).unwrap();
+            wal.append(&newer).unwrap();
+            let lines = wal.raw_schema_lines().unwrap();
+            wal.rotate::<i64>(&lines, &[]).unwrap();
+        }
+        // Simulate a crash between a rotation's two renames: no live file.
+        fs::remove_file(&wal_path).unwrap();
+        assert!(!wal_path.exists());
+
+        let mut store: InMemory<i64> = InMemory::with_threshold(1024);
+        let wal = Wal::open(&wal_path).unwrap();
+        assert!(
+            wal_path.exists(),
+            "open must self-heal from the newest archive"
+        );
+        wal.replay(&mut store).unwrap();
+
+        let Some((c, v)) = newer.taus.first() else {
+            return;
+        };
+        assert_eq!(
+            store.at(&newer.lens, c[0].0),
+            Some(*v),
+            "replay must recover the newest archive's content"
+        );
+    }
+
+    #[hegel::test]
+    fn pbt_poisoned_wal_rejects_appends_until_reopen(tc: TestCase) {
+        let entry = tc.draw(entry_gen_i64());
+        let tmp = NamedTempFile::new().unwrap();
+        let mut wal = Wal::open(tmp.path()).unwrap();
+        wal.poison_for_test();
+        let err = wal.append(&entry).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+        assert!(
+            err.to_string().contains("poisoned"),
+            "error must name the poison: {err}"
+        );
+        let mut reopened = Wal::open(tmp.path()).unwrap();
+        reopened.append(&entry).unwrap();
     }
 }

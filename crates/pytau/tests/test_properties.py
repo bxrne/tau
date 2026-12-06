@@ -5,6 +5,7 @@ Every test draws random inputs with Hypothesis and checks an invariant.
 
 import math
 import tempfile
+import threading
 from pathlib import Path
 
 import hypothesis.strategies as st
@@ -14,6 +15,8 @@ from hypothesis import given, settings
 import tau
 
 I64 = st.integers(min_value=-(2**63), max_value=2**63 - 1)
+I64_MIN = -(2**63)
+I64_MAX = 2**63 - 1
 
 SCALARS = st.one_of(
     I64,
@@ -131,16 +134,143 @@ def test_range_matches_point_lookups(rows):
 
 
 @settings(deadline=None, max_examples=30)
-@given(rows=INTERVALS)
-def test_lens_indexing_matches_methods(rows):
+@given(rows=INTERVALS, probe=st.integers(min_value=-2000, max_value=2000))
+def test_lens_point_indexing_matches_at(rows, probe):
     engine = tau.Tau()
     lens = engine.create_lens("x", "int")
     data = non_overlapping(rows)
     for s, e, v in data:
         lens.append(s, e, v)
-    for probe in (0, 10, 50):
-        assert lens[probe] == lens.at(probe)
-    assert lens[0:100] == lens.range(0, 100)
+    assert lens[probe] == lens.at(probe)
+
+
+@settings(deadline=None, max_examples=50)
+@given(rows=INTERVALS, start=I64, stop=I64)
+def test_slice_equals_range(rows, start, stop):
+    """`lens[start:stop]` and `lens.range(start, stop)` never disagree.
+
+    Covers start == stop, start > stop and full-width i64 bounds. Both forms
+    raise TauError for an empty or inverted range.
+    """
+    engine = tau.Tau()
+    lens = engine.create_lens("x", "int")
+    data = non_overlapping(rows)
+    for s, e, v in data:
+        lens.append(s, e, v)
+    try:
+        expected = lens.range(start, stop)
+    except tau.TauError:
+        with pytest.raises(tau.TauError):
+            lens[start:stop]
+        return
+    assert lens[start:stop] == expected
+
+
+def test_slice_none_bounds():
+    """None bounds mean the full time axis, matching explicit i64 bounds."""
+    engine = tau.Tau()
+    lens = engine.create_lens("x", "int")
+    lens.append(-10, 10, 1)
+    assert lens[:] == lens.range(I64_MIN, I64_MAX)
+    assert lens[:100] == lens.range(I64_MIN, 100)
+    assert lens[0:] == lens.range(0, I64_MAX)
+    assert lens[:] == [(-10, 10, 1)]
+
+
+@pytest.mark.parametrize("step", [2, -1, 0])
+def test_slice_step_other_than_one_is_rejected(step):
+    engine = tau.Tau()
+    lens = engine.create_lens("x", "int")
+    with pytest.raises(TypeError, match="step"):
+        lens[0:100:step]
+
+
+def test_slice_step_none_and_one_are_accepted():
+    engine = tau.Tau()
+    lens = engine.create_lens("x", "int")
+    lens.append(0, 100, 1)
+    assert lens[0:100:] == lens[0:100:1] == lens.range(0, 100)
+
+
+def test_at_rejects_as_of_with_layer_id():
+    engine = tau.Tau()
+    lens = engine.create_lens("x", "int")
+    lens.append(0, 10, 1)
+    with pytest.raises(TypeError, match="mutually exclusive"):
+        lens.at(5, as_of=1_000, layer_id=0)
+
+
+def test_at_still_accepts_each_argument_alone():
+    engine = tau.Tau()
+    lens = engine.create_lens("x", "int")
+    engine.set_fixed_clock_ms(1_000)
+    lens.append(0, 10, 1)
+    assert lens.at(5, as_of=2_000) == 1
+    layers = lens.history()
+    assert lens.at(5, layer_id=layers[0].id) == 1
+    assert lens.at(5) == 1
+    engine.set_fixed_clock_ms(None)
+
+
+def test_lens_binds_to_its_creation_database():
+    """A lens keeps operating on its creation database after use_database."""
+    engine = tau.Tau()
+    engine.create_database("a")
+    engine.create_database("b")
+    engine.use_database("a")
+    a = engine.create_lens("x", "int")
+    a.append(0, 10, 1)
+    engine.use_database("b")
+    b = engine.create_lens("x", "int")
+    b.append(0, 10, 2)
+
+    for active in ("b", "a", "b"):
+        engine.use_database(active)
+        assert a.at(5) == 1
+        assert b.at(5) == 2
+        assert a.range(0, 10) == [(0, 10, 1)]
+        assert b.range(0, 10) == [(0, 10, 2)]
+        # The caller's active cursor survives lens calls.
+        assert engine.active == active
+
+
+@settings(deadline=None, max_examples=10)
+@given(rows=INTERVALS, probe=st.integers(min_value=-2000, max_value=2000))
+def test_single_database_threaded_lens_calls_are_race_free(rows, probe):
+    """Lens calls stay correct while another thread reselects the only db."""
+    engine = tau.Tau()
+    lens = engine.create_lens("x", "int")
+    data = non_overlapping(rows)
+    if not data:
+        return
+    for s, e, v in data:
+        lens.append(s, e, v)
+    s0, _, v0 = data[0]
+    errors = []
+
+    def flipper():
+        for _ in range(100):
+            engine.use_database("default")
+
+    def reader():
+        try:
+            for _ in range(100):
+                assert lens.at(probe) == reference(data, probe)
+                assert lens.at(s0) == v0
+                assert lens[0:100] == lens.range(0, 100)
+        except AssertionError as err:
+            errors.append(err)
+        except tau.TauError as err:
+            errors.append(err)
+
+    threads = [threading.Thread(target=flipper)] + [
+        threading.Thread(target=reader) for _ in range(3)
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors, errors
 
 
 @settings(deadline=None, max_examples=30)

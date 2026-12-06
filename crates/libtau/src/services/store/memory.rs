@@ -367,13 +367,17 @@ mod tests {
 
     #[hegel::test]
     fn pbt_append_returns_did_compact_consistent_with_layer_count(tc: TestCase) {
-        // append() returns true iff post-append len < prior+1, i.e. compaction
-        // shortened the stack.
+        // append() returns true iff the append crossed the compact threshold
+        // (derived here from the layer count reported before the append) and
+        // compaction shortened the stack. All layers in this construction
+        // share one generation and adjacent equal values, so a triggered
+        // compaction always collapses the stack.
         let k = tc.draw(gs::integers::<usize>().min_value(1).max_value(8));
         let n = tc.draw(gs::integers::<usize>().min_value(1).max_value(20));
         let mut store: InMemory<i32> = InMemory::with_threshold(k);
-        let mut last_did_compact = false;
         for i in 0..i64::try_from(n).unwrap_or(i64::MAX) {
+            let before_len = store.layers("s").map_or(0, |l| l.len());
+            let expected = before_len.saturating_add(1) > k;
             let layer = Layer::new_at(
                 u64::try_from(i).unwrap_or(0).saturating_add(1),
                 vec![Tau::new(
@@ -383,15 +387,16 @@ mod tests {
                 )],
                 0,
             );
-            last_did_compact = store.append("s", layer).unwrap();
+            let did_compact = store.append("s", layer).unwrap();
+            assert_eq!(
+                did_compact, expected,
+                "op {i}: did_compact must be exactly the threshold crossing (before_len={before_len}, k={k})"
+            );
         }
         if n > k {
             // Some compaction must have fired at least once.
             let final_len = store.layers("s").unwrap().len();
             assert!(final_len <= k.saturating_add(1));
         }
-        // The final report agrees with the resulting state: did_compact
-        // means "after this append the layer count decreased".
-        let _ = last_did_compact;
     }
 }

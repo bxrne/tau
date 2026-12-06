@@ -138,6 +138,14 @@ where
     /// the per-lens override (0 disables compaction); `None` reverts to the
     /// engine-wide default.
     fn set_lens_compact_threshold(&mut self, _lens: &str, _threshold: Option<usize>) {}
+
+    /// Drain this backend's record of on-disk fragments that failed to
+    /// decode and were silently skipped by reads (`layers`/`scan`/`get`
+    /// keep serving the surviving data). Backends without on-disk runs, or
+    /// that never skip a corrupt fragment, need not override this.
+    fn take_corruption_log(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// Newest-wins (optionally `as_of`-scoped) point lookup over an explicit,

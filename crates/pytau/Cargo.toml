@@ -13,10 +13,15 @@ crate-type = ["cdylib", "rlib"]
 test = false
 
 [features]
-# jemalloc is the default allocator for the Python extension on Unix.
-default = ["jemalloc"]
+# jemalloc is opt-in only. tikv-jemallocator uses initial-exec TLS, which a
+# dlopened extension cannot allocate on Linux: `import tau` then fails with
+# "cannot allocate memory in static TLS block". Enable jemalloc only when
+# linking this crate as an rlib into a host binary, never for the wheel.
+default = []
 extension-module = ["pyo3/extension-module"]
 jemalloc = ["libtau/jemalloc"]
+# Stable ABI wheels: one wheel per OS covers every CPython >= 3.9.
+abi3 = ["pyo3/abi3-py39"]
 
 [dependencies]
 libtau = { workspace = true }

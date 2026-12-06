@@ -66,9 +66,22 @@ impl QueryService {
         if ts.len() != arity {
             return Err(crate::services::db::arity_error(name, arity, ts.len()));
         }
+        // TTL applies to the axis-0 (valid time) coordinate, matching the 1-D
+        // `at` semantics.
+        if let (Some(cutoff), Some(&t0)) = (ttl_cutoff(&state, name), ts.first())
+            && t0 < cutoff
+        {
+            return Ok(None);
+        }
         Ok(state.db.get(name, ts, as_of))
     }
 
+    /// Point lookup at valid time `t` as of transaction time `as_of`.
+    ///
+    /// TTL is deliberately NOT applied: `at_as_of` is a bitemporal query, and
+    /// history (including expired-by-TTL data) must stay queryable as of any
+    /// past transaction time. The point lookup `at` and the range scans apply
+    /// TTL; this method and `history` do not.
     pub(crate) fn at_as_of(
         &self,
         name: &str,
@@ -96,6 +109,11 @@ impl QueryService {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         ensure_base_lens(&state, name, "at_layer")?;
         ensure_single_axis(&state, name, "at_layer")?;
+        // TTL applies to the pinned lookup the same way it applies to `at`,
+        // so a TTL'd lens hides pre-cutoff data regardless of access path.
+        if ttl_cutoff(&state, name).is_some_and(|c| t < c) {
+            return Ok(None);
+        }
         Ok(state
             .db
             .layers(name)
@@ -105,6 +123,13 @@ impl QueryService {
             .cloned())
     }
 
+    /// Per-layer metadata for `HISTORY`, optionally filtered to layers
+    /// overlapping `range`.
+    ///
+    /// TTL is deliberately NOT applied: bitemporal history must remain fully
+    /// queryable, including layers whose valid time has expired by TTL. The
+    /// point lookups (`at`, `at_nd`, `at_layer`) and range scans
+    /// (`range`, `range_nd`, `reduce`) do apply TTL.
     pub(crate) fn history(
         &self,
         name: &str,
@@ -187,7 +212,13 @@ impl QueryService {
         if supplied != arity {
             return Err(crate::services::db::arity_error(name, arity, supplied));
         }
-        Ok(state.db.scan(name, start, end, fixed, None))
+        // TTL applies to the axis-0 (valid time) scan window, matching the
+        // 1-D `range` semantics: the effective start never precedes the cutoff.
+        let effective_start = ttl_cutoff(&state, name).map_or(start, |c| start.max(c));
+        if effective_start >= end {
+            return Ok(vec![]);
+        }
+        Ok(state.db.scan(name, effective_start, end, fixed, None))
     }
 
     pub(crate) fn reduce(
@@ -236,5 +267,58 @@ impl QueryService {
             .collect();
         names.sort();
         Ok(names)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::arithmetic_side_effects)]
+    use crate::engine::Tau;
+    use crate::expr::Type;
+    use crate::value::Value;
+
+    #[test]
+    fn ttl_hides_pre_cutoff_nd_data_but_history_keeps_it() {
+        let engine = Tau::in_memory();
+        // now_secs() == 2000; a 10 s TTL puts the cutoff at valid time 1990.
+        engine.clock().set_fixed_now_ms(2_000_000);
+        // TTL is a 1-D feature, but the nd accessors must honor it too.
+        let x = engine.create_lens("x", Type::Int).unwrap();
+        x.append_batch(vec![(0, 100, Value::Int(1)), (2_500, 2_600, Value::Int(2))])
+            .unwrap();
+        x.set_ttl(10).unwrap();
+
+        // at_nd hides the pre-cutoff interval, shows the post-cutoff one.
+        assert_eq!(x.at_nd(&[50], None).unwrap(), None);
+        assert_eq!(x.at_nd(&[2_550], None).unwrap(), Some(Value::Int(2)));
+
+        // range_nd over the pre-cutoff window is empty; the cutoff clamps
+        // the effective start.
+        assert!(x.range_nd(0, 100, &[]).unwrap().is_empty());
+        assert_eq!(
+            x.range_nd(1_000, 2_600, &[]).unwrap(),
+            vec![(2_500, 2_600, Value::Int(2))]
+        );
+
+        // history is bitemporal: TTL never hides layers from it.
+        let layers = x.history(None).unwrap();
+        assert_eq!(layers.len(), 1);
+    }
+
+    #[test]
+    fn ttl_hides_pre_cutoff_data_in_at_layer_but_history_keeps_it() {
+        let engine = Tau::in_memory();
+        engine.clock().set_fixed_now_ms(2_000_000);
+        let x = engine.create_lens("x", Type::Int).unwrap();
+        x.append(0, 100, 7).unwrap();
+        x.set_ttl(10).unwrap();
+
+        let layers = x.history(None).unwrap();
+        let id = layers.first().unwrap().id;
+        // The point lookup and the pinned-layer lookup agree on the cutoff.
+        assert_eq!(x.at(50).unwrap(), None);
+        assert_eq!(x.at_layer(50, id).unwrap(), None);
+        // ...while history still reports the layer.
+        assert_eq!(x.history(None).unwrap().len(), 1);
     }
 }

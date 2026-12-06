@@ -1,5 +1,22 @@
 //! Database service: mutations, schema management, transactions, and
 //! backup/restore over the shared database registry.
+//!
+//! # Write contract
+//!
+//! Every mutation is WAL-first: a schema or data line is appended to the WAL
+//! before any in-memory or store state changes, so a failed WAL write leaves
+//! memory and disk consistent (`Err` implies nothing was written). Writes
+//! that trigger dependent materialisations (`write_layer` with materialised
+//! dependents) preflight the whole dependent recomputation against a scratch
+//! copy of the state before writing anything: an evaluation error rejects
+//! the write with the source lens and the WAL untouched. The only residual
+//! partial-write path is a WAL I/O failure part-way through a multi-layer
+//! write or a committed transaction; the latter surfaces explicitly as
+//! [`ExecError::CommitIncomplete`].
+//!
+//! `commit` is two-phase: every buffered operation is validated against the
+//! overlaid state first (nothing applied on a validation error), then the
+//! validated operations are applied in order.
 
 pub(crate) mod database;
 
@@ -13,7 +30,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use crate::clock::Clock;
 use crate::expr::{Expr, Type};
 use crate::model::{Layer, LayerId, Tau, Timestamp};
-use crate::schema::{SchemaOp, parse_csv_value};
+use crate::schema::{SchemaOp, ensure_expr_depth, parse_csv_value};
 use crate::services::query::eval::{materialise_expr, would_cycle};
 use crate::services::store::{
     FaultInjector, InMemory, Sstable, Store,
@@ -71,6 +88,12 @@ pub enum ExecError {
     NoActiveTransaction,
     /// Direct write targeted a materialised (`xderive`) lens.
     MaterialisedLens(String),
+    /// A lens or database name is empty, too long, or contains a character
+    /// that is dangerous for the wire format or filesystem.
+    InvalidName(String),
+    /// A commit failed mid-sequence after earlier buffered operations were
+    /// already applied. The engine is left with those operations in effect.
+    CommitIncomplete(String),
 }
 
 impl fmt::Display for ExecError {
@@ -96,6 +119,11 @@ impl fmt::Display for ExecError {
             Self::TransactionAlreadyActive => write!(f, "transaction already active"),
             Self::NoActiveTransaction => write!(f, "no active transaction"),
             Self::MaterialisedLens(name) => write!(f, "materialised lens: {name}"),
+            Self::InvalidName(msg) => write!(f, "invalid name: {msg}"),
+            Self::CommitIncomplete(msg) => write!(
+                f,
+                "commit incomplete: {msg}; operations before the failing one were already applied"
+            ),
         }
     }
 }
@@ -277,6 +305,51 @@ pub(crate) fn arity_error(name: &str, declared: usize, supplied: usize) -> ExecE
     ))
 }
 
+/// Longest accepted lens or database name, in characters.
+const MAX_NAME_LEN: usize = 128;
+
+/// Reject lens names that are empty, over-long, or contain whitespace,
+/// control characters, ':' or '%'. Those characters break the WAL's
+/// newline-framed, space/colon-separated wire format.
+pub(crate) fn validate_lens_name(name: &str) -> Result<(), ExecError> {
+    validate_name(name, "lens")
+}
+
+/// Database names get the lens rules plus path-safety: the name is joined raw
+/// onto the data directory, so path separators and '.'/'..' components are
+/// rejected outright.
+fn validate_database_name(name: &str) -> Result<(), ExecError> {
+    validate_name(name, "database")?;
+    if name == "." || name == ".." || name.contains('/') || name.contains('\\') {
+        return Err(ExecError::InvalidName(format!(
+            "database name {name:?} must not be a path or contain path separators"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_name(name: &str, kind: &str) -> Result<(), ExecError> {
+    if name.is_empty() {
+        return Err(ExecError::InvalidName(format!(
+            "{kind} name must not be empty"
+        )));
+    }
+    if name.chars().count() > MAX_NAME_LEN {
+        return Err(ExecError::InvalidName(format!(
+            "{kind} name exceeds {MAX_NAME_LEN} characters"
+        )));
+    }
+    if name
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || c == ':' || c == '%')
+    {
+        return Err(ExecError::InvalidName(format!(
+            "{kind} name must not contain whitespace, control characters, ':' or '%'"
+        )));
+    }
+    Ok(())
+}
+
 /// A lens-scoped mutation that can be executed immediately or buffered inside a
 /// transaction.
 #[derive(Clone)]
@@ -328,6 +401,260 @@ pub(crate) enum LensOp {
 }
 
 type PendingOp = (Option<String>, LensOp);
+
+/// A lens a buffered transaction op creates, tracked so later buffered ops
+/// can be validated against the state the transaction would leave.
+#[derive(Clone)]
+enum TxnCreatedLens {
+    Base { ty: Type, axes: Vec<String> },
+    Derived(Expr),
+    Xderived(Expr),
+}
+
+/// The create/drop effects of the earlier buffered ops of one transaction,
+/// overlaid on the durable state during commit validation.
+#[derive(Default)]
+struct TxnOverlay {
+    created: HashMap<String, TxnCreatedLens>,
+    dropped: HashSet<String>,
+}
+
+impl TxnOverlay {
+    fn lens_exists(&self, state: &DbState, name: &str) -> bool {
+        if self.dropped.contains(name) {
+            return false;
+        }
+        if self.created.contains_key(name) {
+            return true;
+        }
+        state.base_types.contains_key(name)
+            || state.derived.contains_key(name)
+            || state.xderived.contains_key(name)
+    }
+
+    fn base_type(&self, state: &DbState, name: &str) -> Option<Type> {
+        if self.dropped.contains(name) {
+            return None;
+        }
+        match self.created.get(name) {
+            Some(TxnCreatedLens::Base { ty, .. }) => Some(*ty),
+            Some(TxnCreatedLens::Derived(_) | TxnCreatedLens::Xderived(_)) => None,
+            None => state.base_types.get(name).copied(),
+        }
+    }
+
+    fn is_materialised(&self, state: &DbState, name: &str) -> bool {
+        if self.dropped.contains(name) {
+            return false;
+        }
+        if matches!(self.created.get(name), Some(TxnCreatedLens::Xderived(_))) {
+            return true;
+        }
+        state.xderived.contains_key(name)
+    }
+
+    /// Axis count for a base lens: `None` means single-axis (the durable
+    /// state records an `axes` entry only for multi-axis lenses).
+    fn axes_len(&self, state: &DbState, name: &str) -> Option<usize> {
+        match self.created.get(name) {
+            Some(TxnCreatedLens::Base { axes, .. }) => {
+                if axes.is_empty() {
+                    None
+                } else {
+                    Some(axes.len())
+                }
+            }
+            _ if self.dropped.contains(name) => None,
+            _ => state.axes.get(name).map(Vec::len),
+        }
+    }
+
+    /// The derived-map view a later buffered derive must be cycle-checked
+    /// against: the durable map plus lenses this transaction derived.
+    fn combined_derived(&self, state: &DbState) -> HashMap<String, Expr> {
+        let mut out: HashMap<String, Expr> = state
+            .derived
+            .iter()
+            .filter(|(k, _)| !self.dropped.contains(k.as_str()))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (k, created) in &self.created {
+            match created {
+                TxnCreatedLens::Derived(e) | TxnCreatedLens::Xderived(e) => {
+                    out.insert(k.clone(), e.clone());
+                }
+                TxnCreatedLens::Base { .. } => {}
+            }
+        }
+        out
+    }
+}
+
+/// Validate one buffered op against `state` overlaid with the transaction's
+/// earlier ops, recording the op's create/drop effect in `ov`. Pure: no
+/// mutation of `state`.
+fn validate_lens_op(state: &DbState, ov: &mut TxnOverlay, op: &LensOp) -> Result<(), ExecError> {
+    match op {
+        LensOp::CreateLens { name, ty, axes } => {
+            validate_lens_name(name)?;
+            if ov.lens_exists(state, name) {
+                return Err(ExecError::DuplicateLens(name.into()));
+            }
+            {
+                let mut seen: HashSet<&str> = HashSet::new();
+                if axes.iter().any(|a| !seen.insert(a.as_str())) {
+                    return Err(ExecError::InvalidExpr("axes names must be distinct".into()));
+                }
+            }
+            ov.created.insert(
+                name.into(),
+                TxnCreatedLens::Base {
+                    ty: *ty,
+                    axes: axes.clone(),
+                },
+            );
+        }
+        LensOp::Append { name, taus } => {
+            validate_append(state, ov, name, taus)?;
+        }
+        LensOp::AppendNd { name, taus } => {
+            validate_append_nd(state, ov, name, taus)?;
+        }
+        LensOp::CopyCsv { name, path } => {
+            let taus = read_csv_taus(path)?;
+            validate_append(state, ov, name, &taus)?;
+        }
+        LensOp::Derive { name, expr, .. } => {
+            validate_lens_name(name)?;
+            if let Err(msg) = ensure_expr_depth(expr) {
+                return Err(ExecError::InvalidExpr(msg));
+            }
+            if ov.lens_exists(state, name) {
+                return Err(ExecError::DuplicateLens(name.into()));
+            }
+            let derived = ov.combined_derived(state);
+            let mut visited = HashSet::default();
+            if would_cycle(&derived, name, expr, &mut visited) {
+                return Err(ExecError::CycleDetected(name.into()));
+            }
+            for dep in collect_deps(state, expr) {
+                ensure_single_axis(state, &dep, "derive")?;
+            }
+            ov.created
+                .insert(name.into(), TxnCreatedLens::Derived(expr.clone()));
+        }
+        LensOp::Xderive { name, expr, range } => {
+            validate_lens_name(name)?;
+            if let Err(msg) = ensure_expr_depth(expr) {
+                return Err(ExecError::InvalidExpr(msg));
+            }
+            if ov.lens_exists(state, name) {
+                return Err(ExecError::DuplicateLens(name.into()));
+            }
+            let derived = ov.combined_derived(state);
+            let mut visited = HashSet::default();
+            if would_cycle(&derived, name, expr, &mut visited) {
+                return Err(ExecError::CycleDetected(name.into()));
+            }
+            for dep in collect_deps(state, expr) {
+                ensure_single_axis(state, &dep, "xderive")?;
+            }
+            // Best effort: the same materialisation the apply phase runs.
+            materialise_expr(state, expr, *range)?;
+            ov.created
+                .insert(name.into(), TxnCreatedLens::Xderived(expr.clone()));
+        }
+        LensOp::DropLens { name } => {
+            if !ov.lens_exists(state, name) {
+                return Err(ExecError::UnknownLens(name.into()));
+            }
+            ov.dropped.insert(name.clone());
+            ov.created.remove(name);
+        }
+        LensOp::SetTtl { name, .. } | LensOp::UnsetTtl { name } => {
+            if !ov.lens_exists(state, name) {
+                return Err(ExecError::UnknownLens(name.into()));
+            }
+            overlay_ensure_single_axis(state, ov, name, "ttl")?;
+        }
+        LensOp::SetCompact { name, .. } | LensOp::UnsetCompact { name } => {
+            if !ov.lens_exists(state, name) {
+                return Err(ExecError::UnknownLens(name.into()));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn overlay_ensure_single_axis(
+    state: &DbState,
+    ov: &TxnOverlay,
+    name: &str,
+    op_kind: &str,
+) -> Result<(), ExecError> {
+    if let Some(n) = ov.axes_len(state, name) {
+        return Err(ExecError::InvalidExpr(format!(
+            "{op_kind}: lens '{name}' has {n} axes; supply one coordinate per axis"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_append(
+    state: &DbState,
+    ov: &TxnOverlay,
+    name: &str,
+    taus: &[(Timestamp, Timestamp, Value)],
+) -> Result<(), ExecError> {
+    if taus.is_empty() {
+        return Ok(());
+    }
+    if ov.is_materialised(state, name) {
+        return Err(ExecError::MaterialisedLens(name.into()));
+    }
+    let ty = ov
+        .base_type(state, name)
+        .ok_or_else(|| ExecError::UnknownLens(name.into()))?;
+    if let Some(n) = ov.axes_len(state, name) {
+        return Err(arity_error(name, n, 1));
+    }
+    let owned: Vec<(Timestamp, Timestamp, Value)> = taus.to_vec();
+    build_1d_taus(name, ty, owned)?;
+    Ok(())
+}
+
+fn validate_append_nd(
+    state: &DbState,
+    ov: &TxnOverlay,
+    name: &str,
+    taus: &[(Vec<(Timestamp, Timestamp)>, Value)],
+) -> Result<(), ExecError> {
+    if taus.is_empty() {
+        return Ok(());
+    }
+    if ov.is_materialised(state, name) {
+        return Err(ExecError::MaterialisedLens(name.into()));
+    }
+    let ty = ov
+        .base_type(state, name)
+        .ok_or_else(|| ExecError::UnknownLens(name.into()))?;
+    let arity = ov.axes_len(state, name).unwrap_or(1);
+    if arity == 1 {
+        let flat: Result<Vec<_>, ExecError> = taus
+            .iter()
+            .map(|(coords, val)| match coords.as_slice() {
+                [(s, e)] => Ok((*s, *e, val.clone())),
+                _ => Err(arity_error(name, 1, coords.len())),
+            })
+            .collect();
+        return validate_append(state, ov, name, &flat?);
+    }
+    let tau_vec = build_nd_taus(name, arity, ty, taus)?;
+    if Layer::try_new_nd_at(0, tau_vec, 0).is_none() {
+        return Err(ExecError::InvalidRange);
+    }
+    Ok(())
+}
 
 /// The mutation service.
 pub(crate) struct DbService {
@@ -504,21 +831,51 @@ impl DbService {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
             .ok_or(ExecError::NoActiveTransaction)?;
-        for (db_name, op) in entries {
-            let db_arc = {
-                let reg = self
-                    .registry
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let name = db_name.as_deref().ok_or(ExecError::NoActiveDatabase)?;
-                reg.databases
-                    .get(name)
-                    .cloned()
-                    .ok_or_else(|| ExecError::UnknownDatabase(name.into()))?
-            };
-            Self::exec_lens(&db_arc, op, false)?;
+        let total = entries.len();
+        // Phase 1: resolve every entry and validate each buffered op against
+        // the current state with the earlier buffered ops overlaid. Nothing
+        // is applied, so a validation error leaves every database untouched.
+        let mut db_arcs: Vec<Arc<RwLock<DbState>>> = Vec::with_capacity(total);
+        let mut overlays: HashMap<Option<String>, TxnOverlay> = HashMap::default();
+        for (db_name, op) in &entries {
+            let db_arc = self.resolve_db_arc(db_name.as_deref())?;
+            let overlay = overlays.entry(db_name.clone()).or_default();
+            let state = db_arc
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            validate_lens_op(&state, overlay, op)?;
+            drop(state);
+            db_arcs.push(db_arc);
+        }
+        // Phase 2: apply the validated ops in order. After validation only
+        // I/O (or a concurrent mutation between the phases) can fail; if ops
+        // before the failing one were applied, report that explicitly.
+        let mut applied: usize = 0;
+        for (db_arc, (_, op)) in db_arcs.into_iter().zip(entries) {
+            if let Err(e) = Self::exec_lens(&db_arc, op, false) {
+                if applied == 0 {
+                    return Err(e);
+                }
+                return Err(ExecError::CommitIncomplete(format!(
+                    "operation {} of {total} failed: {e}",
+                    applied.saturating_add(1)
+                )));
+            }
+            applied = applied.saturating_add(1);
         }
         Ok(())
+    }
+
+    fn resolve_db_arc(&self, db_name: Option<&str>) -> Result<Arc<RwLock<DbState>>, ExecError> {
+        let reg = self
+            .registry
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let name = db_name.ok_or(ExecError::NoActiveDatabase)?;
+        reg.databases
+            .get(name)
+            .cloned()
+            .ok_or_else(|| ExecError::UnknownDatabase(name.into()))
     }
 
     pub(crate) fn rollback(&self) -> Result<(), ExecError> {
@@ -531,6 +888,7 @@ impl DbService {
     }
 
     pub(crate) fn create_database(&self, name: &str) -> Result<(), ExecError> {
+        validate_database_name(name)?;
         let (db_state, schema_ops) = {
             let reg = self
                 .registry
@@ -637,6 +995,11 @@ impl DbService {
         let mut state = db_arc
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Validation guards new persistence; replay keeps historical names
+        // working even if they predate the validation rules.
+        if !in_replay {
+            validate_lens_name(name)?;
+        }
         if state.base_types.contains_key(name) || state.derived.contains_key(name) {
             return Err(ExecError::DuplicateLens(name.into()));
         }
@@ -682,32 +1045,18 @@ impl DbService {
         if let Some(axes) = state.axes.get(name) {
             return Err(arity_error(name, axes.len(), 1));
         }
-        let mut tau_vec: Vec<Tau<Value>> = Vec::with_capacity(taus.len());
-        for (start, end, value) in taus {
-            if start >= end {
-                return Err(ExecError::InvalidRange);
-            }
-            if let Some(got) = value.ty()
-                && got != ty
-            {
-                return Err(ExecError::TypeMismatch {
-                    lens: name.into(),
-                    expected: ty,
-                    got: value.type_name().into(),
-                });
-            }
-            tau_vec.push(Tau::new(start, end, value));
-        }
-        tau_vec.sort_by_key(super::super::model::Tau::start);
-        if tau_vec.windows(2).any(|w| match w {
-            [a, b] => a.end() > b.start(),
-            _ => false,
-        }) {
-            return Err(ExecError::InvalidRange);
-        }
+        let tau_vec = build_1d_taus(name, ty, taus)?;
         let id = state.next_layer_id;
-        state.next_layer_id = state.next_layer_id.saturating_add(1);
         let layer = Layer::new_sorted_unchecked(id, tau_vec, state.clock.now_ms());
+        // All-or-nothing: when materialised lenses depend on this one, run the
+        // full dependent rematerialisation against a scratch copy of the state
+        // (store + schema maps) that already includes this layer, before any
+        // write. An evaluation error then leaves the source lens and the WAL
+        // untouched.
+        if !state.xderived.is_empty() {
+            preflight_rematerialise(&state, name, &layer)?;
+        }
+        state.next_layer_id = state.next_layer_id.saturating_add(1);
         state.db.append(name, layer)?;
         if !state.xderived.is_empty() {
             let mut visited = HashSet::default();
@@ -750,22 +1099,7 @@ impl DbService {
             .base_types
             .get(name)
             .ok_or_else(|| ExecError::UnknownLens(name.into()))?;
-        let mut tau_vec: Vec<Tau<Value>> = Vec::with_capacity(taus.len());
-        for (coords, val) in taus {
-            if coords.len() != arity {
-                return Err(arity_error(name, arity, coords.len()));
-            }
-            if let Some(got) = val.ty()
-                && got != ty
-            {
-                return Err(ExecError::TypeMismatch {
-                    lens: name.into(),
-                    expected: ty,
-                    got: val.type_name().into(),
-                });
-            }
-            tau_vec.push(Tau::try_new_nd(coords, val.clone()).ok_or(ExecError::InvalidRange)?);
-        }
+        let tau_vec = build_nd_taus(name, arity, ty, taus)?;
         let id = state.next_layer_id;
         state.next_layer_id = state.next_layer_id.saturating_add(1);
         let layer = Layer::try_new_nd_at(id, tau_vec, state.clock.now_ms())
@@ -775,27 +1109,7 @@ impl DbService {
     }
 
     fn copy_lens(db_arc: &Arc<RwLock<DbState>>, name: &str, path: &str) -> Result<(), ExecError> {
-        let content = fs::read_to_string(path)?;
-        let mut taus: Vec<(Timestamp, Timestamp, Value)> = Vec::new();
-        for (lineno, line) in content.lines().enumerate() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            let bad =
-                |what: &str| ExecError::Io(format!("line {}: {what}", lineno.saturating_add(1)));
-            let mut parts = line.splitn(3, ',').map(str::trim);
-            let (Some(s), Some(e), Some(v)) = (parts.next(), parts.next(), parts.next()) else {
-                return Err(bad("expected start,end,value"));
-            };
-            let start: Timestamp = s
-                .parse()
-                .map_err(|_| bad(&format!("invalid start {s:?}")))?;
-            let end: Timestamp = e.parse().map_err(|_| bad(&format!("invalid end {e:?}")))?;
-            let value =
-                parse_csv_value(v).ok_or_else(|| bad(&format!("cannot parse value {v:?}")))?;
-            taus.push((start, end, value));
-        }
+        let taus = read_csv_taus(path)?;
         Self::write_layer(db_arc, name, taus)
     }
 
@@ -811,6 +1125,12 @@ impl DbService {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.base_types.contains_key(name) || state.derived.contains_key(name) {
             return Err(ExecError::DuplicateLens(name.into()));
+        }
+        if !in_replay {
+            validate_lens_name(name)?;
+            if let Err(msg) = ensure_expr_depth(&expr) {
+                return Err(ExecError::InvalidExpr(msg));
+            }
         }
         let mut visited = HashSet::default();
         if would_cycle(&state.derived, name, &expr, &mut visited) {
@@ -859,6 +1179,10 @@ impl DbService {
         {
             return Err(ExecError::DuplicateLens(name.into()));
         }
+        validate_lens_name(name)?;
+        if let Err(msg) = ensure_expr_depth(&expr) {
+            return Err(ExecError::InvalidExpr(msg));
+        }
         let mut visited = HashSet::default();
         if would_cycle(&state.derived, name, &expr, &mut visited) {
             return Err(ExecError::CycleDetected(name.into()));
@@ -903,18 +1227,21 @@ impl DbService {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         ensure_lens_exists(&state, name)?;
         ensure_single_axis(&state, name, "ttl")?;
-        let op = if let Some(s) = secs {
-            state.ttl_secs.insert(name.into(), s);
-            SchemaOp::SetTtl {
+        // WAL first: a failed schema append must leave memory unchanged.
+        let op = secs.map_or_else(
+            || SchemaOp::UnsetTtl { name: name.into() },
+            |s| SchemaOp::SetTtl {
                 name: name.into(),
                 secs: s,
-            }
-        } else {
-            state.ttl_secs.remove(name);
-            SchemaOp::UnsetTtl { name: name.into() }
-        };
+            },
+        );
         if !in_replay {
             state.db.append_schema(&op.encode())?;
+        }
+        if let Some(s) = secs {
+            state.ttl_secs.insert(name.into(), s);
+        } else {
+            state.ttl_secs.remove(name);
         }
         Ok(())
     }
@@ -929,20 +1256,24 @@ impl DbService {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         ensure_lens_exists(&state, name)?;
-        let op = if let Some(n) = threshold {
-            state.db.set_lens_compact_threshold(name, Some(n))?;
-            state.compact_overrides.insert(name.into(), n);
-            SchemaOp::SetCompact {
+        // WAL first: a failed schema append must leave memory (and the store's
+        // compaction override) unchanged.
+        let op = threshold.map_or_else(
+            || SchemaOp::UnsetCompact { name: name.into() },
+            |n| SchemaOp::SetCompact {
                 name: name.into(),
                 threshold: n,
-            }
+            },
+        );
+        if !in_replay {
+            state.db.append_schema(&op.encode())?;
+        }
+        if let Some(n) = threshold {
+            state.db.set_lens_compact_threshold(name, Some(n))?;
+            state.compact_overrides.insert(name.into(), n);
         } else {
             state.db.set_lens_compact_threshold(name, None)?;
             state.compact_overrides.remove(name);
-            SchemaOp::UnsetCompact { name: name.into() }
-        };
-        if !in_replay {
-            state.db.append_schema(&op.encode())?;
         }
         Ok(())
     }
@@ -955,22 +1286,27 @@ impl DbService {
         let mut state = db_arc
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let in_types = state.base_types.remove(name).is_some();
-        let in_derived = state.derived.remove(name).is_some();
+        // Membership first: an unknown lens must leave state untouched.
+        let known = state.base_types.contains_key(name)
+            || state.derived.contains_key(name)
+            || state.xderived.contains_key(name);
+        if !known {
+            return Err(ExecError::UnknownLens(name.into()));
+        }
+        // WAL first: persist the DROP before removing any state or store
+        // data, so a failed append leaves memory and disk consistent.
+        if !in_replay {
+            let op = SchemaOp::DropLens { name: name.into() };
+            state.db.append_schema(&op.encode())?;
+            state.db.drop_lens(name);
+        }
+        state.base_types.remove(name);
+        state.derived.remove(name);
         state.derived_ranges.remove(name);
         state.axes.remove(name);
         state.compact_overrides.remove(name);
-        let was_materialised = state.xderived.remove(name).is_some();
-        if in_types || in_derived || was_materialised {
-            if !in_replay {
-                state.db.drop_lens(name);
-                let op = SchemaOp::DropLens { name: name.into() };
-                state.db.append_schema(&op.encode())?;
-            }
-            Ok(())
-        } else {
-            Err(ExecError::UnknownLens(name.into()))
-        }
+        state.xderived.remove(name);
+        Ok(())
     }
 
     pub(crate) fn backup_database(&self, name: &str, path: &Path) -> Result<(), ExecError> {
@@ -1104,6 +1440,93 @@ fn infer_type(taus: &[(Timestamp, Timestamp, Value)]) -> Option<Type> {
     taus.iter().find_map(|(_, _, v)| v.ty())
 }
 
+/// Pure validation + construction of a 1-D tau batch: every interval must be
+/// non-degenerate, every value must match the declared type, and the sorted
+/// batch must not overlap. Shared by the write path and commit validation.
+fn build_1d_taus(
+    name: &str,
+    ty: Type,
+    taus: Vec<(Timestamp, Timestamp, Value)>,
+) -> Result<Vec<Tau<Value>>, ExecError> {
+    let mut tau_vec: Vec<Tau<Value>> = Vec::with_capacity(taus.len());
+    for (start, end, value) in taus {
+        if start >= end {
+            return Err(ExecError::InvalidRange);
+        }
+        if let Some(got) = value.ty()
+            && got != ty
+        {
+            return Err(ExecError::TypeMismatch {
+                lens: name.into(),
+                expected: ty,
+                got: value.type_name().into(),
+            });
+        }
+        tau_vec.push(Tau::new(start, end, value));
+    }
+    tau_vec.sort_by_key(super::super::model::Tau::start);
+    if tau_vec.windows(2).any(|w| match w {
+        [a, b] => a.end() > b.start(),
+        _ => false,
+    }) {
+        return Err(ExecError::InvalidRange);
+    }
+    Ok(tau_vec)
+}
+
+/// Pure validation + construction of an N-D tau batch: one coordinate pair
+/// per axis, every value matching the declared type, non-degenerate
+/// intervals. Overlap is checked later by [`Layer::try_new_nd_at`].
+fn build_nd_taus(
+    name: &str,
+    arity: usize,
+    ty: Type,
+    taus: &[(Vec<(Timestamp, Timestamp)>, Value)],
+) -> Result<Vec<Tau<Value>>, ExecError> {
+    let mut tau_vec: Vec<Tau<Value>> = Vec::with_capacity(taus.len());
+    for (coords, val) in taus {
+        if coords.len() != arity {
+            return Err(arity_error(name, arity, coords.len()));
+        }
+        if let Some(got) = val.ty()
+            && got != ty
+        {
+            return Err(ExecError::TypeMismatch {
+                lens: name.into(),
+                expected: ty,
+                got: val.type_name().into(),
+            });
+        }
+        tau_vec.push(Tau::try_new_nd(coords, val.clone()).ok_or(ExecError::InvalidRange)?);
+    }
+    Ok(tau_vec)
+}
+
+/// Read and parse a CSV file into `(start, end, value)` taus. Shared by the
+/// write path and commit validation.
+fn read_csv_taus(path: &str) -> Result<Vec<(Timestamp, Timestamp, Value)>, ExecError> {
+    let content = fs::read_to_string(path)?;
+    let mut taus: Vec<(Timestamp, Timestamp, Value)> = Vec::new();
+    for (lineno, line) in content.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let bad = |what: &str| ExecError::Io(format!("line {}: {what}", lineno.saturating_add(1)));
+        let mut parts = line.splitn(3, ',').map(str::trim);
+        let (Some(s), Some(e), Some(v)) = (parts.next(), parts.next(), parts.next()) else {
+            return Err(bad("expected start,end,value"));
+        };
+        let start: Timestamp = s
+            .parse()
+            .map_err(|_| bad(&format!("invalid start {s:?}")))?;
+        let end: Timestamp = e.parse().map_err(|_| bad(&format!("invalid end {e:?}")))?;
+        let value = parse_csv_value(v).ok_or_else(|| bad(&format!("cannot parse value {v:?}")))?;
+        taus.push((start, end, value));
+    }
+    Ok(taus)
+}
+
 fn collect_deps(state: &DbState, expr: &Expr) -> Vec<String> {
     let mut out = Vec::new();
     collect_deps_into(state, expr, &mut out);
@@ -1176,4 +1599,318 @@ fn rematerialise_dependents(
         rematerialise_dependents(state, &m, visited)?;
     }
     Ok(())
+}
+
+/// Dry-run of the rematerialisation a write of `layer` to `name` would
+/// trigger: replays the full dependent traversal against a scratch database
+/// seeded with the current layers plus the pending source layer. Pure with
+/// respect to the real state: an `Err` means the real write would fail, so
+/// the caller must not write anything.
+///
+/// The scratch copy shares the real clock (TTL cutoffs behave identically)
+/// but its own store, so appends during the dry run are discarded. Only a
+/// clock tick between the dry run and the real run can make the real run
+/// fail after this returned `Ok`; that residual is surfaced as an error from
+/// the real run.
+fn preflight_rematerialise(
+    state: &DbState,
+    name: &str,
+    layer: &Layer<Value>,
+) -> Result<(), ExecError> {
+    let mut scratch = InMemory::<Value>::with_threshold(usize::MAX);
+    for (lens_name, layers) in state.db.export_layers() {
+        for l in layers {
+            scratch.append(&lens_name, l)?;
+        }
+    }
+    scratch.append(name, layer.clone())?;
+    let mut scratch_state = DbState {
+        db: Database::new(scratch),
+        base_types: state.base_types.clone(),
+        next_layer_id: state.next_layer_id,
+        derived: state.derived.clone(),
+        derived_ranges: state.derived_ranges.clone(),
+        xderived: state.xderived.clone(),
+        ttl_secs: state.ttl_secs.clone(),
+        axes: state.axes.clone(),
+        compact_overrides: state.compact_overrides.clone(),
+        clock: state.clock.clone(),
+    };
+    let mut visited = HashSet::default();
+    rematerialise_dependents(&mut scratch_state, name, &mut visited)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::cast_lossless,
+        clippy::cast_possible_truncation,
+        clippy::cast_possible_wrap,
+        clippy::cast_precision_loss,
+        clippy::cast_sign_loss,
+        clippy::float_cmp
+    )]
+    use super::*;
+    use crate::clock::Clock;
+    use crate::expr::{Type, UnOp};
+    use crate::services::store::COMPACT_THRESHOLD;
+
+    fn service_with_wal(dir: &std::path::Path) -> (DbService, Arc<FaultInjector>) {
+        let clock = Arc::new(Clock::system());
+        let faults = Arc::new(FaultInjector::new());
+        let svc = DbService::new(
+            StorageBackend::Memory,
+            COMPACT_THRESHOLD,
+            clock,
+            faults.clone(),
+        );
+        svc.open_wal_default(dir.join("t.wal")).unwrap();
+        (svc, faults)
+    }
+
+    fn active_state(svc: &DbService) -> Arc<RwLock<DbState>> {
+        svc.registry()
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active_db_arc()
+            .unwrap()
+    }
+
+    fn int_lens(name: &str) -> LensOp {
+        LensOp::CreateLens {
+            name: name.into(),
+            ty: Type::Int,
+            axes: vec![],
+        }
+    }
+
+    #[test]
+    fn create_lens_rejects_invalid_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, _) = service_with_wal(dir.path());
+        for bad in [
+            "",
+            "has space",
+            "tab\there",
+            "colon:x",
+            "pct%x",
+            "nl\nx",
+            "cr\rx",
+            "bell\u{7}x",
+        ] {
+            let err = svc.apply_lens_op(int_lens(bad)).unwrap_err();
+            assert!(
+                matches!(err, ExecError::InvalidName(_)),
+                "{bad:?} should be rejected, got {err:?}"
+            );
+        }
+        // Nothing was persisted: the schema stays empty.
+        assert!(active_state(&svc).read().unwrap().base_types.is_empty());
+    }
+
+    #[test]
+    fn create_lens_rejects_over_long_names_but_accepts_the_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, _) = service_with_wal(dir.path());
+        let too_long = "n".repeat(MAX_NAME_LEN + 1);
+        assert!(matches!(
+            svc.apply_lens_op(int_lens(&too_long)).unwrap_err(),
+            ExecError::InvalidName(_)
+        ));
+        // Exactly at the cap is accepted.
+        let at_cap = "n".repeat(MAX_NAME_LEN);
+        svc.apply_lens_op(int_lens(&at_cap)).unwrap();
+        assert!(
+            active_state(&svc)
+                .read()
+                .unwrap()
+                .base_types
+                .contains_key(&at_cap)
+        );
+    }
+
+    #[test]
+    fn create_database_rejects_invalid_names() {
+        let svc = DbService::new(
+            StorageBackend::Memory,
+            COMPACT_THRESHOLD,
+            Arc::new(Clock::system()),
+            Arc::new(FaultInjector::new()),
+        );
+        for bad in [
+            "",
+            "a b",
+            "a\tb",
+            "a:b",
+            "a%b",
+            "a\nb",
+            "a/b",
+            "a\\b",
+            ".",
+            "..",
+            "../escape",
+            "sub/dir",
+        ] {
+            assert!(
+                matches!(svc.create_database(bad), Err(ExecError::InvalidName(_))),
+                "{bad:?} should be rejected"
+            );
+        }
+        svc.create_database("good-name").unwrap();
+    }
+
+    #[test]
+    fn set_ttl_wal_failure_leaves_state_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, faults) = service_with_wal(dir.path());
+        svc.apply_lens_op(int_lens("x")).unwrap();
+        faults.arm_wal_write_failure(1);
+        let err = svc
+            .apply_lens_op(LensOp::SetTtl {
+                name: "x".into(),
+                secs: 10,
+            })
+            .unwrap_err();
+        assert!(matches!(err, ExecError::Io(_)));
+        // WAL-first: the failed append left the ttl map untouched.
+        assert!(active_state(&svc).read().unwrap().ttl_secs.is_empty());
+        // The injector disarmed itself, so a retry succeeds.
+        svc.apply_lens_op(LensOp::SetTtl {
+            name: "x".into(),
+            secs: 10,
+        })
+        .unwrap();
+        assert_eq!(
+            active_state(&svc).read().unwrap().ttl_secs.get("x"),
+            Some(&10)
+        );
+    }
+
+    #[test]
+    fn set_compact_wal_failure_leaves_state_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, faults) = service_with_wal(dir.path());
+        svc.apply_lens_op(int_lens("x")).unwrap();
+        faults.arm_wal_write_failure(1);
+        let err = svc
+            .apply_lens_op(LensOp::SetCompact {
+                name: "x".into(),
+                threshold: 4,
+            })
+            .unwrap_err();
+        assert!(matches!(err, ExecError::Io(_)));
+        assert!(
+            active_state(&svc)
+                .read()
+                .unwrap()
+                .compact_overrides
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn drop_lens_wal_failure_keeps_lens_and_store_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, faults) = service_with_wal(dir.path());
+        svc.apply_lens_op(int_lens("x")).unwrap();
+        svc.apply_lens_op(LensOp::Append {
+            name: "x".into(),
+            taus: vec![(0, 10, Value::Int(7))],
+        })
+        .unwrap();
+        faults.arm_wal_write_failure(1);
+        let err = svc
+            .apply_lens_op(LensOp::DropLens { name: "x".into() })
+            .unwrap_err();
+        assert!(matches!(err, ExecError::Io(_)));
+        // WAL-first: the failed DROP schema append left everything in place.
+        let state = active_state(&svc);
+        {
+            let st = state.read().unwrap();
+            assert!(st.base_types.contains_key("x"));
+            assert_eq!(st.db.at_name("x", 5), Some(Value::Int(7)));
+        }
+        // Retry after the auto-disarm drops the lens for real.
+        svc.apply_lens_op(LensOp::DropLens { name: "x".into() })
+            .unwrap();
+        let st = state.read().unwrap();
+        assert!(!st.base_types.contains_key("x"));
+        assert_eq!(st.db.at_name("x", 5), None);
+    }
+
+    fn unary_chain(n: usize) -> Expr {
+        let mut expr = Expr::Lit(Value::Int(1));
+        for _ in 0..n {
+            expr = Expr::unary(UnOp::Neg, expr);
+        }
+        expr
+    }
+
+    #[test]
+    fn derive_rejects_depth_over_limit_without_persisting() {
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, _) = service_with_wal(dir.path());
+        let err = svc
+            .apply_lens_op(LensOp::Derive {
+                name: "deep".into(),
+                expr: unary_chain(257),
+                range: None,
+            })
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("depth"),
+            "expected a depth error, got {err:?}"
+        );
+        // Nothing persisted: a fresh replay of the same WAL lacks the lens.
+        drop(svc);
+        let (svc2, _) = service_with_wal(dir.path());
+        assert!(
+            !active_state(&svc2)
+                .read()
+                .unwrap()
+                .derived
+                .contains_key("deep")
+        );
+    }
+
+    #[test]
+    fn derive_depth_256_persists_and_replays_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, _) = service_with_wal(dir.path());
+        svc.apply_lens_op(LensOp::Derive {
+            name: "deep".into(),
+            expr: unary_chain(256),
+            range: None,
+        })
+        .unwrap();
+        drop(svc);
+        let (svc2, _) = service_with_wal(dir.path());
+        assert!(
+            active_state(&svc2)
+                .read()
+                .unwrap()
+                .derived
+                .contains_key("deep")
+        );
+    }
+
+    #[test]
+    fn xderive_rejects_depth_over_limit_without_persisting() {
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, _) = service_with_wal(dir.path());
+        let err = svc
+            .apply_lens_op(LensOp::Xderive {
+                name: "deep".into(),
+                expr: unary_chain(257),
+                range: Some((0, 10)),
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("depth"));
+        let state = active_state(&svc);
+        let st = state.read().unwrap();
+        assert!(!st.xderived.contains_key("deep"));
+        assert!(!st.base_types.contains_key("deep"));
+    }
 }
