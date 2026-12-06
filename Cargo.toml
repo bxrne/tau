@@ -37,3 +37,6 @@ panic_in_result_fn = "deny"
 panic = "deny"
 exit = "deny"
 as_conversions = "deny"
+# Locks are held on purpose to keep an operation atomic (WAL-first ordering,
+# checkpoint serialization). This heuristic would ask to release them early.
+significant_drop_tightening = "allow"

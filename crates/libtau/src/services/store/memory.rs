@@ -27,10 +27,12 @@ impl<V> Default for InMemory<V> {
 }
 
 impl<V> InMemory<V> {
+    #[must_use]
     pub fn new() -> Self {
         Self::with_threshold(COMPACT_THRESHOLD)
     }
 
+    #[must_use]
     pub fn with_threshold(compact_threshold: usize) -> Self {
         Self {
             lenses: HashMap::default(),
@@ -57,11 +59,12 @@ where
             .get(lens)
             .copied()
             .unwrap_or(self.compact_threshold);
-        let mut did_compact = false;
-        if effective > 0 && layers.len() > effective {
+        let did_compact = if effective > 0 && layers.len() > effective {
             compact_layers(&mut layers);
-            did_compact = layers.len() < before + 1;
-        }
+            layers.len() < before.saturating_add(1)
+        } else {
+            false
+        };
         self.lenses.insert(lens.to_string(), Arc::from(layers));
         Ok(did_compact)
     }
@@ -89,6 +92,16 @@ where
 
 #[cfg(test)]
 mod tests {
+    #![allow(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::cast_lossless,
+        clippy::cast_possible_truncation,
+        clippy::cast_possible_wrap,
+        clippy::cast_precision_loss,
+        clippy::cast_sign_loss,
+        clippy::float_cmp
+    )]
     use super::*;
     use crate::model::{Tau, Timestamp};
     use crate::services::store::layers::compact_layers;
@@ -121,8 +134,8 @@ mod tests {
             let mut taus = Vec::with_capacity(specs.len());
             let mut cursor: i64 = 0;
             for (width, gap, v) in specs {
-                let s = cursor + gap;
-                let e = s + width;
+                let s = cursor.saturating_add(gap);
+                let e = s.saturating_add(width);
                 taus.push(Tau::new(s, e, v));
                 cursor = e;
             }
@@ -146,7 +159,9 @@ mod tests {
                 taus_vec
                     .into_iter()
                     .enumerate()
-                    .map(|(i, t)| Layer::new_at(i as u64 + 1, t, 0))
+                    .map(|(i, t)| {
+                        Layer::new_at(u64::try_from(i).unwrap_or(0).saturating_add(1), t, 0)
+                    })
                     .collect()
             })
     }
@@ -206,7 +221,7 @@ mod tests {
         let probe = tc.draw(gs::integers::<i64>().min_value(-10).max_value(500));
 
         let before = at_brute(&stack, probe);
-        let mut compacted = stack.clone();
+        let mut compacted = stack;
         compact_layers(&mut compacted);
         let after = compacted.iter().rev().find_map(|l| l.at(probe)).copied();
         assert_eq!(before, after);
@@ -239,11 +254,17 @@ mod tests {
         let stack: Vec<Layer<i8>> = stack
             .into_iter()
             .enumerate()
-            .map(|(g, l)| Layer::new_at(l.id, l.taus.to_vec(), g as i64 + 1))
+            .map(|(g, l)| {
+                Layer::new_at(
+                    l.id,
+                    l.taus.to_vec(),
+                    i64::try_from(g).unwrap_or(0).saturating_add(1),
+                )
+            })
             .collect();
         let distinct: std::collections::BTreeSet<i64> =
             stack.iter().map(|l| l.written_at).collect();
-        let mut compacted = stack.clone();
+        let mut compacted = stack;
         compact_layers(&mut compacted);
         let compacted_gens: std::collections::BTreeSet<i64> =
             compacted.iter().map(|l| l.written_at).collect();
@@ -263,7 +284,13 @@ mod tests {
         let stack: Vec<Layer<i8>> = stack
             .into_iter()
             .enumerate()
-            .map(|(g, l)| Layer::new_at(l.id, l.taus.to_vec(), g as i64 + 1))
+            .map(|(g, l)| {
+                Layer::new_at(
+                    l.id,
+                    l.taus.to_vec(),
+                    i64::try_from(g).unwrap_or(0).saturating_add(1),
+                )
+            })
             .collect();
         let probe = tc.draw(gs::integers::<i64>().min_value(-10).max_value(500));
         let as_of = tc.draw(gs::integers::<i64>().min_value(0).max_value(12));
@@ -306,12 +333,16 @@ mod tests {
         // For any threshold k and any (k+1) single-tau layers, the store
         // ends with at most one layer (compaction always runs).
         let k = tc.draw(gs::integers::<usize>().min_value(1).max_value(16));
-        let n = k + 1;
+        let n = k.saturating_add(1);
         let mut store: InMemory<i32> = InMemory::with_threshold(k);
-        for i in 0..n as i64 {
+        for i in 0..i64::try_from(n).unwrap_or(i64::MAX) {
             let layer = Layer::new_at(
-                i as u64 + 1,
-                vec![Tau::new(i * 10, i * 10 + 10, i as i32)],
+                u64::try_from(i).unwrap_or(0).saturating_add(1),
+                vec![Tau::new(
+                    i.saturating_mul(10),
+                    i.saturating_mul(10).saturating_add(10),
+                    i32::try_from(i).unwrap_or(0),
+                )],
                 0,
             );
             store.append("s", layer).unwrap();
@@ -342,14 +373,22 @@ mod tests {
         let n = tc.draw(gs::integers::<usize>().min_value(1).max_value(20));
         let mut store: InMemory<i32> = InMemory::with_threshold(k);
         let mut last_did_compact = false;
-        for i in 0..n as i64 {
-            let layer = Layer::new_at(i as u64 + 1, vec![Tau::new(i * 10, i * 10 + 10, 0)], 0);
+        for i in 0..i64::try_from(n).unwrap_or(i64::MAX) {
+            let layer = Layer::new_at(
+                u64::try_from(i).unwrap_or(0).saturating_add(1),
+                vec![Tau::new(
+                    i.saturating_mul(10),
+                    i.saturating_mul(10).saturating_add(10),
+                    0,
+                )],
+                0,
+            );
             last_did_compact = store.append("s", layer).unwrap();
         }
         if n > k {
             // Some compaction must have fired at least once.
             let final_len = store.layers("s").unwrap().len();
-            assert!(final_len <= k + 1);
+            assert!(final_len <= k.saturating_add(1));
         }
         // The final report agrees with the resulting state: did_compact
         // means "after this append the layer count decreased".

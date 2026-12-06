@@ -28,20 +28,22 @@ pub(crate) struct QueryService {
 }
 
 impl QueryService {
-    pub(crate) fn new(registry: Arc<RwLock<Registry>>) -> Self {
+    pub(crate) const fn new(registry: Arc<RwLock<Registry>>) -> Self {
         Self { registry }
     }
 
     fn active_db_arc(&self) -> Result<Arc<RwLock<DbState>>, ExecError> {
         self.registry
             .read()
-            .expect("registry lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .active_db_arc()
     }
 
     pub(crate) fn at(&self, name: &str, t: Timestamp) -> Result<Option<Value>, ExecError> {
         let db_arc = self.active_db_arc()?;
-        let state = db_arc.read().expect("db lock poisoned");
+        let state = db_arc
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         ensure_single_axis(&state, name, "at")?;
         if ttl_cutoff(&state, name).is_some_and(|c| t < c) {
             return Ok(None);
@@ -56,7 +58,9 @@ impl QueryService {
         as_of: Option<i64>,
     ) -> Result<Option<Value>, ExecError> {
         let db_arc = self.active_db_arc()?;
-        let state = db_arc.read().expect("db lock poisoned");
+        let state = db_arc
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         ensure_base_lens(&state, name, "at_nd")?;
         let arity = state.axes.get(name).map_or(1, Vec::len);
         if ts.len() != arity {
@@ -72,7 +76,9 @@ impl QueryService {
         as_of: i64,
     ) -> Result<Option<Value>, ExecError> {
         let db_arc = self.active_db_arc()?;
-        let state = db_arc.read().expect("db lock poisoned");
+        let state = db_arc
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         ensure_base_lens(&state, name, "at_as_of")?;
         ensure_single_axis(&state, name, "at_as_of")?;
         Ok(state.db.get(name, &[t], Some(as_of)))
@@ -85,7 +91,9 @@ impl QueryService {
         layer_id: u64,
     ) -> Result<Option<Value>, ExecError> {
         let db_arc = self.active_db_arc()?;
-        let state = db_arc.read().expect("db lock poisoned");
+        let state = db_arc
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         ensure_base_lens(&state, name, "at_layer")?;
         ensure_single_axis(&state, name, "at_layer")?;
         Ok(state
@@ -103,7 +111,9 @@ impl QueryService {
         range: Option<(Timestamp, Timestamp)>,
     ) -> Result<Vec<LayerInfo>, ExecError> {
         let db_arc = self.active_db_arc()?;
-        let state = db_arc.read().expect("db lock poisoned");
+        let state = db_arc
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         ensure_lens_exists(&state, name)?;
         Ok(state
             .db
@@ -138,7 +148,9 @@ impl QueryService {
             return Err(ExecError::InvalidRange);
         }
         let db_arc = self.active_db_arc()?;
-        let state = db_arc.read().expect("db lock poisoned");
+        let state = db_arc
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         ensure_lens_exists(&state, name)?;
         ensure_single_axis(&state, name, "range")?;
         let effective_start = ttl_cutoff(&state, name).map_or(start, |c| start.max(c));
@@ -166,15 +178,14 @@ impl QueryService {
             return Err(ExecError::InvalidRange);
         }
         let db_arc = self.active_db_arc()?;
-        let state = db_arc.read().expect("db lock poisoned");
+        let state = db_arc
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         ensure_base_lens(&state, name, "range_nd")?;
         let arity = state.axes.get(name).map_or(1, Vec::len);
-        if fixed.len() + 1 != arity {
-            return Err(crate::services::db::arity_error(
-                name,
-                arity,
-                fixed.len() + 1,
-            ));
+        let supplied = fixed.len().saturating_add(1);
+        if supplied != arity {
+            return Err(crate::services::db::arity_error(name, arity, supplied));
         }
         Ok(state.db.scan(name, start, end, fixed, None))
     }
@@ -190,7 +201,9 @@ impl QueryService {
             return Err(ExecError::InvalidRange);
         }
         let db_arc = self.active_db_arc()?;
-        let state = db_arc.read().expect("db lock poisoned");
+        let state = db_arc
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         ensure_lens_exists(&state, name)?;
         ensure_single_axis(&state, name, "reduce")?;
         let effective_start = ttl_cutoff(&state, name).map_or(start, |c| start.max(c));
@@ -201,7 +214,10 @@ impl QueryService {
     }
 
     pub(crate) fn databases(&self) -> Vec<String> {
-        let reg = self.registry.read().expect("registry lock poisoned");
+        let reg = self
+            .registry
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut names: Vec<String> = reg.databases.keys().cloned().collect();
         names.sort();
         names
@@ -209,7 +225,9 @@ impl QueryService {
 
     pub(crate) fn lenses(&self) -> Result<Vec<String>, ExecError> {
         let db_arc = self.active_db_arc()?;
-        let state = db_arc.read().expect("db lock poisoned");
+        let state = db_arc
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut names: Vec<String> = state
             .base_types
             .keys()

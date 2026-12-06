@@ -69,18 +69,25 @@ fn checksum_str(data: &str) -> u32 {
 }
 
 fn write_u32(w: &mut impl io::Write, n: u32) -> io::Result<()> {
-    let mut buf = [0u8; 10];
-    let mut i = buf.len();
+    let mut digits = [0u8; 10];
+    let mut count = 0usize;
     let mut val = n;
     loop {
-        i -= 1;
-        buf[i] = b'0' + (val % 10) as u8;
-        val /= 10;
+        let digit = u8::try_from(val.checked_rem(10).unwrap_or(0)).unwrap_or(0);
+        let Some(slot) = digits.get_mut(count) else {
+            break;
+        };
+        *slot = b'0'.saturating_add(digit);
+        count = count.saturating_add(1);
+        val = val.checked_div(10).unwrap_or(0);
         if val == 0 {
             break;
         }
     }
-    w.write_all(&buf[i..])
+    for byte in digits.get(..count).unwrap_or(&[]).iter().rev() {
+        w.write_all(&[*byte])?;
+    }
+    Ok(())
 }
 
 /// Write one serialised data entry.
@@ -89,7 +96,7 @@ fn write_data_line<V: Codec>(w: &mut impl Write, entry: &WalEntry<V>) -> io::Res
 }
 
 /// One serialised append record.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WalEntry<V> {
     pub layer_id: LayerId,
     /// Wall-clock milliseconds since Unix epoch when this layer was written.
@@ -102,6 +109,7 @@ pub struct WalEntry<V> {
 
 impl<V: Clone> WalEntry<V> {
     /// Snapshot a layer as a WAL entry (Arc-backed taus make the clone cheap).
+    #[must_use]
     pub fn from_layer(lens: &str, layer: &Layer<V>) -> Self {
         Self {
             layer_id: layer.id,
@@ -144,7 +152,7 @@ fn decode_tau_token<V: Codec>(tok: &str) -> Option<(Vec<(Timestamp, Timestamp)>,
         if k < 2 {
             return None;
         }
-        let mut parts = rest.splitn(2 * k + 1, ':');
+        let mut parts = rest.splitn(k.saturating_mul(2).saturating_add(1), ':');
         let mut coords = Vec::with_capacity(k);
         for _ in 0..k {
             let lo: Timestamp = parts.next()?.parse().ok()?;
@@ -164,6 +172,7 @@ fn decode_tau_token<V: Codec>(tok: &str) -> Option<(Vec<(Timestamp, Timestamp)>,
 impl<V: Codec> WalEntry<V> {
     /// Serialise to the WAL line format with checksum prefix.
     /// Format: `<crc32> <layer_id> <written_at_ms> <lens_name> [<taus>]`
+    #[must_use]
     pub fn serialise(&self) -> String {
         let taus_str = self
             .taus
@@ -180,7 +189,7 @@ impl<V: Codec> WalEntry<V> {
             )
         };
         let checksum = checksum_str(&payload);
-        format!("{} {}", checksum, payload)
+        format!("{checksum} {payload}")
     }
 
     /// Deserialise from one line of the log file, verifying checksum.
@@ -214,7 +223,7 @@ impl<V: Codec> WalEntry<V> {
                 .collect::<Option<Vec<_>>>()?
         };
 
-        Some(WalEntry {
+        Some(Self {
             layer_id,
             written_at,
             lens,
@@ -250,13 +259,16 @@ impl Wal {
     }
 
     fn check_write_fault(&self) -> io::Result<()> {
-        match &self.injector {
-            Some(inj) => inj.check_wal_write(),
-            None => Ok(()),
-        }
+        self.injector
+            .as_ref()
+            .map_or(Ok(()), |inj| inj.check_wal_write())
     }
 
     /// Open (or create) the WAL at `path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the I/O error when the file cannot be opened or created.
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
         let path = path.as_ref().to_path_buf();
         let file = OpenOptions::new().create(true).append(true).open(&path)?;
@@ -271,31 +283,35 @@ impl Wal {
     }
 
     /// Toggle per-record `fsync`.
-    pub fn set_fsync_each(&mut self, on: bool) {
+    pub const fn set_fsync_each(&mut self, on: bool) {
         self.fsync_each = on;
     }
 
     /// Set a soft file-size cap in bytes.
-    pub fn set_max_bytes(&mut self, bytes: u64) {
+    pub const fn set_max_bytes(&mut self, bytes: u64) {
         self.max_bytes = Some(bytes);
     }
 
     /// Return the current on-disk size of the WAL file in bytes, or `0`.
+    #[must_use]
     pub fn size_bytes(&self) -> u64 {
-        fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0)
+        fs::metadata(&self.path).map_or(0, |m| m.len())
     }
 
     /// Returns `true` when a max-bytes limit is configured and reached.
+    #[must_use]
     pub fn needs_rotation(&self) -> bool {
         let Some(max) = self.max_bytes else {
             return false;
         };
-        fs::metadata(&self.path)
-            .map(|m| m.len() >= max)
-            .unwrap_or(false)
+        fs::metadata(&self.path).is_ok_and(|m| m.len() >= max)
     }
 
     /// Explicitly flush and `sync_data` the underlying file.
+    ///
+    /// # Errors
+    ///
+    /// Returns the I/O error of the flush or the sync.
     pub fn sync(&mut self) -> io::Result<()> {
         self.writer.flush()?;
         self.writer.get_ref().sync_data()
@@ -306,6 +322,11 @@ impl Wal {
     }
 
     /// Write one entry to disk, syncing if `fsync_each` is enabled.
+    ///
+    /// # Errors
+    ///
+    /// Returns the I/O error of the write or the sync, and the error of an
+    /// armed fault injector.
     pub fn append<V: Codec>(&mut self, entry: &WalEntry<V>) -> io::Result<()> {
         self.check_write_fault()?;
         write_data_line(&mut self.writer, entry)?;
@@ -314,6 +335,11 @@ impl Wal {
 
     /// Fast path: serialise a [`Layer`] directly into the WAL without
     /// constructing an intermediate `WalEntry`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the I/O error of the write or the sync, and the error of an
+    /// armed fault injector.
     pub fn append_layer<V: Codec + Clone>(
         &mut self,
         lens: &str,
@@ -350,6 +376,11 @@ impl Wal {
     }
 
     /// Replay every persisted entry into `store` in write order.
+    ///
+    /// # Errors
+    ///
+    /// Returns the I/O error of reading the log, and the error of the store
+    /// when it rejects a replayed layer.
     pub fn replay<V>(&self, store: &mut dyn Store<V>) -> io::Result<()>
     where
         V: Codec + Clone + Send + Sync + 'static,
@@ -397,14 +428,23 @@ impl Wal {
     }
 
     /// Append a schema operation string to the log (`S:<crc32> <op>`).
+    ///
+    /// # Errors
+    ///
+    /// Returns the I/O error of the write or the sync, and the error of an
+    /// armed fault injector.
     pub fn append_schema(&mut self, op_text: &str) -> io::Result<()> {
         self.check_write_fault()?;
         let ck = checksum_str(op_text);
-        writeln!(self.writer, "S:{} {}", ck, op_text)?;
+        writeln!(self.writer, "S:{ck} {op_text}")?;
         self.maybe_sync()
     }
 
     /// Return the raw `S:` lines as they appear in the WAL file.
+    ///
+    /// # Errors
+    ///
+    /// Returns the I/O error of reading the log.
     pub fn raw_schema_lines(&self) -> io::Result<Vec<String>> {
         let file = File::open(&self.path)?;
         let reader = BufReader::new(file);
@@ -420,6 +460,10 @@ impl Wal {
     }
 
     /// Return the decoded schema operation strings stored in the WAL.
+    ///
+    /// # Errors
+    ///
+    /// Returns the I/O error of reading the log.
     pub fn replay_schemas(&self) -> io::Result<Vec<String>> {
         let file = File::open(&self.path)?;
         let reader = BufReader::new(file);
@@ -437,6 +481,10 @@ impl Wal {
 
     /// Rotate the WAL: archive the current file to `<path>.<unix_ms>`, then
     /// write a fresh file containing `raw_schema_lines` followed by `entries`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the I/O error of the flush, the write, the sync or the rename.
     pub fn rotate<V: Codec>(
         &mut self,
         raw_schema_lines: &[String],
@@ -449,7 +497,7 @@ impl Wal {
             let tmp_file = File::create(&tmp)?;
             let mut writer = BufWriter::new(tmp_file);
             for line in raw_schema_lines {
-                writeln!(writer, "{}", line)?;
+                writeln!(writer, "{line}")?;
             }
             for entry in entries {
                 write_data_line(&mut writer, entry)?;
@@ -472,6 +520,10 @@ impl Wal {
     }
 
     /// Return the set of layer IDs present as data entries in the WAL.
+    ///
+    /// # Errors
+    ///
+    /// Returns the I/O error of reading the log.
     #[cfg(test)]
     pub fn data_layer_ids(&self) -> io::Result<HashSet<LayerId>> {
         let file = File::open(&self.path)?;
@@ -497,6 +549,16 @@ impl Wal {
 
 #[cfg(test)]
 mod tests {
+    #![allow(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::cast_lossless,
+        clippy::cast_possible_truncation,
+        clippy::cast_possible_wrap,
+        clippy::cast_precision_loss,
+        clippy::cast_sign_loss,
+        clippy::float_cmp
+    )]
     use super::*;
     use crate::services::store::memory::InMemory;
     use hegel::TestCase;
@@ -531,8 +593,8 @@ mod tests {
                         let mut taus = Vec::with_capacity(specs.len());
                         let mut cursor: i64 = 0;
                         for (width, gap, v) in specs {
-                            let s = cursor + gap;
-                            let e = s + width;
+                            let s = cursor.saturating_add(gap);
+                            let e = s.saturating_add(width);
                             taus.push((vec![(s, e)], v));
                             cursor = e;
                         }
@@ -568,8 +630,8 @@ mod tests {
     #[hegel::test]
     fn pbt_entry_deserialise_never_panics_on_arbitrary_text(tc: TestCase) {
         let s = tc.draw(gs::text().max_size(256));
-        let _ = WalEntry::<i64>::deserialise(&s);
-        let _ = WalEntry::<bool>::deserialise(&s);
+        drop(WalEntry::<i64>::deserialise(&s));
+        drop(WalEntry::<bool>::deserialise(&s));
     }
 
     #[hegel::test]
@@ -577,13 +639,20 @@ mod tests {
         let entry = tc.draw(entry_gen_i64());
         let line = entry.serialise();
         let delta = tc.draw(gs::integers::<u32>().min_value(1).max_value(8));
-        let first_byte = line.as_bytes()[0];
-        let corrupted_first = ((first_byte - b'0' + delta as u8) % 10) + b'0';
+        let Some(&first_byte) = line.as_bytes().first() else {
+            return;
+        };
+        let d = u8::try_from(delta).unwrap_or(0);
+        let corrupted_first = first_byte
+            .wrapping_sub(b'0')
+            .wrapping_add(d)
+            .wrapping_rem(10)
+            .wrapping_add(b'0');
         if corrupted_first == first_byte {
             return;
         }
-        let mut corrupted = String::from(corrupted_first as char);
-        corrupted.push_str(&line[1..]);
+        let mut corrupted = String::from(char::from(corrupted_first));
+        corrupted.push_str(line.get(1..).unwrap_or(""));
         assert!(WalEntry::<i64>::deserialise(&corrupted).is_none());
     }
 
@@ -627,19 +696,12 @@ mod tests {
         check_encode_into(&tc.draw(gs::booleans()));
     }
 
-    fn test_write_u32() {
-        let cases = vec![
-            (0u32, "0"),
-            (7u32, "7"),
-            (42u32, "42"),
-            (1234567890u32, "1234567890"),
-            (u32::MAX, "4294967295"),
-        ];
-        for (n, expected) in cases {
-            let mut buf = Vec::new();
-            super::write_u32(&mut buf, n).unwrap();
-            assert_eq!(String::from_utf8(buf).unwrap(), expected);
-        }
+    #[hegel::test]
+    fn pbt_write_u32_matches_decimal_display(tc: TestCase) {
+        let n = tc.draw(gs::integers::<u32>());
+        let mut buf = Vec::new();
+        super::write_u32(&mut buf, n).unwrap();
+        assert_eq!(String::from_utf8(buf).unwrap(), n.to_string());
     }
 
     #[hegel::test]
@@ -705,15 +767,17 @@ mod tests {
         }
     }
 
-    fn replay_returns_err_when_store_append_fails() {
+    #[hegel::test]
+    fn pbt_replay_returns_err_when_store_append_fails(tc: TestCase) {
         let tmp = NamedTempFile::new().unwrap();
         {
             let mut wal = Wal::open(tmp.path()).unwrap();
+            let value = tc.draw(gs::integers::<i64>());
             let entry = WalEntry::<i64> {
                 layer_id: 7,
                 written_at: 0,
                 lens: "myLens".to_string(),
-                taus: vec![(vec![(0, 10)], 1)],
+                taus: vec![(vec![(0, 10)], value)],
             };
             wal.append(&entry).unwrap();
         }
@@ -726,22 +790,24 @@ mod tests {
         assert!(msg.contains("myLens"), "error message: {msg}");
     }
 
-    fn wal_open_creates_file_if_missing() {
+    #[hegel::test]
+    fn pbt_wal_open_creates_file_if_missing(tc: TestCase) {
+        let name = tc.draw(lens_name_gen());
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("new.wal");
+        let path = dir.path().join(format!("{name}.wal"));
         assert!(!path.exists());
         Wal::open(&path).unwrap();
         assert!(path.exists());
     }
 
-    fn wal_replay_on_empty_file_is_a_noop() {
+    #[hegel::test]
+    fn pbt_wal_replay_on_empty_file_is_a_noop(tc: TestCase) {
+        let lens = tc.draw(lens_name_gen());
+        let t = tc.draw(gs::integers::<i64>());
         let tmp = NamedTempFile::new().unwrap();
         let mut store: InMemory<i64> = InMemory::new();
-        Wal::open(tmp.path())
-            .unwrap()
-            .replay(&mut store)
-            .unwrap();
-        assert_eq!(store.at("anything", 0), None);
+        Wal::open(tmp.path()).unwrap().replay(&mut store).unwrap();
+        assert_eq!(store.at(&lens, t), None);
     }
 
     #[hegel::test]
@@ -756,10 +822,7 @@ mod tests {
             writeln!(f, "{}", good_b.serialise()).unwrap();
         }
         let mut store: InMemory<i64> = InMemory::with_threshold(1024);
-        Wal::open(tmp.path())
-            .unwrap()
-            .replay(&mut store)
-            .unwrap();
+        Wal::open(tmp.path()).unwrap().replay(&mut store).unwrap();
 
         let mut reference: InMemory<i64> = InMemory::with_threshold(1024);
         for e in [&good_a, &good_b] {
@@ -821,7 +884,7 @@ mod tests {
 
         let archives: Vec<_> = fs::read_dir(dir.path())
             .unwrap()
-            .filter_map(|e| e.ok())
+            .filter_map(std::result::Result::ok)
             .filter(|e| {
                 let name = e.file_name();
                 let s = name.to_string_lossy();
