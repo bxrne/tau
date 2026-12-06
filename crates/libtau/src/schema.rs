@@ -10,6 +10,40 @@ use crate::value::Value;
 
 const MAX_EXPR_DEPTH: usize = 256;
 
+/// Height of `expr`: the number of edges on the longest root-to-leaf path.
+/// Mirrors the recursion depth [`SchemaOp::decode`] tracks, so an expression
+/// within the limit always encodes and replays cleanly. Saturates just above
+/// [`MAX_EXPR_DEPTH`] so hostile in-memory trees cannot overflow the stack
+/// before the limit rejects them.
+pub fn expr_depth(expr: &Expr) -> usize {
+    fn go(e: &Expr, depth: usize) -> usize {
+        if depth > MAX_EXPR_DEPTH {
+            return depth;
+        }
+        match e {
+            Expr::Lit(_) | Expr::Ident(_) | Expr::Agg { .. } => depth,
+            Expr::Unary { expr, .. } => go(expr, depth.saturating_add(1)),
+            Expr::Binary { lhs, rhs, .. } => {
+                go(lhs, depth.saturating_add(1)).max(go(rhs, depth.saturating_add(1)))
+            }
+        }
+    }
+    go(expr, 0)
+}
+
+/// `Err` when `expr` is deeper than [`MAX_EXPR_DEPTH`]; such an expression
+/// would encode but then silently fail to replay, so persistence rejects it.
+pub fn ensure_expr_depth(expr: &Expr) -> Result<(), String> {
+    let depth = expr_depth(expr);
+    if depth > MAX_EXPR_DEPTH {
+        Err(format!(
+            "expression depth {depth} exceeds the supported maximum of {MAX_EXPR_DEPTH}"
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 /// Persisted schema DDL operation.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SchemaOp {
@@ -427,5 +461,45 @@ mod tests {
     fn pbt_decode_never_panics(tc: TestCase) {
         let s = tc.draw(gs::text().max_size(256));
         drop(SchemaOp::decode(&s));
+    }
+
+    /// A chain of `n` nested unary wrappers around a literal.
+    fn unary_chain(n: usize) -> Expr {
+        let mut expr = Expr::Lit(Value::Int(1));
+        for _ in 0..n {
+            expr = Expr::unary(UnOp::Neg, expr);
+        }
+        expr
+    }
+
+    #[test]
+    fn expr_depth_counts_nesting_edges() {
+        assert_eq!(expr_depth(&Expr::Lit(Value::Int(1))), 0);
+        assert_eq!(expr_depth(&unary_chain(3)), 3);
+    }
+
+    #[test]
+    fn deep_expr_at_limit_256_encodes_and_decodes() {
+        let expr = unary_chain(256);
+        assert_eq!(expr_depth(&expr), 256);
+        let op = SchemaOp::DeriveLens {
+            name: "d".into(),
+            expr,
+            range: None,
+        };
+        let encoded = op.encode();
+        assert_eq!(SchemaOp::decode(&encoded), Some(op));
+    }
+
+    #[test]
+    fn deep_expr_beyond_limit_257_fails_decode() {
+        let op = SchemaOp::DeriveLens {
+            name: "d".into(),
+            expr: unary_chain(257),
+            range: None,
+        };
+        // decode (the replay path) rejects it; the db layer must reject it at
+        // derive time so such an expression is never persisted.
+        assert_eq!(SchemaOp::decode(&op.encode()), None);
     }
 }

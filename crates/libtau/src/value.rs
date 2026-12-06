@@ -12,13 +12,16 @@
 //! ```text
 //! i<int>     i42
 //! f<float>   f3.14
-//! s<escaped> shello%20world      (space, ':' and '%' are percent-escaped)
+//! s<escaped> shello%20world      (space, ':', '%', '\n', '\r' and '\t' are
+//!                                percent-escaped)
 //! b<0|1>     b1
 //! n          n
 //! ```
 //!
-//! The escape set keeps the WAL's whitespace/colon-separated wire format
-//! unambiguous.
+//! The escape set keeps the WAL's newline-framed, whitespace- and
+//! colon-separated wire format unambiguous: no encoded payload may contain a
+//! line break, a raw space, or a raw colon, or replay would mis-tokenise the
+//! record.
 
 use std::io::{self, Read, Write};
 use std::sync::Arc;
@@ -112,12 +115,20 @@ impl From<()> for Value {
 }
 
 /// Write the percent-encoded form of `s` directly into `buf` with no intermediate allocation.
+///
+/// The WAL is newline-framed with space/colon separators, so every character
+/// that could break framing is escaped: '%', ' ', ':', '\n', '\r' and '\t'.
+/// [`unescape`] decodes arbitrary `%XX`, so the extension stays
+/// round-trip compatible with previously written records.
 fn escape_into(s: &str, buf: &mut String) {
     for ch in s.chars() {
         match ch {
             '%' => buf.push_str("%25"),
             ' ' => buf.push_str("%20"),
             ':' => buf.push_str("%3A"),
+            '\n' => buf.push_str("%0A"),
+            '\r' => buf.push_str("%0D"),
+            '\t' => buf.push_str("%09"),
             c => buf.push(c),
         }
     }
@@ -408,6 +419,52 @@ mod tests {
             !enc.get(1..).unwrap_or("").contains(':'),
             "encoded str must not contain raw colon: {enc:?}"
         );
+        for sep in ['\n', '\r', '\t'] {
+            assert!(
+                !enc.get(1..).unwrap_or("").contains(sep),
+                "encoded str must not contain raw line break or tab: {enc:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn codec_str_roundtrips_every_control_character() {
+        // Every C0 control character plus DEL must survive encode + decode.
+        for code in 0x00u32..=0x1F {
+            let c = char::from_u32(code).expect("u32 below 0x20 is a valid char");
+            let s = format!("a{c}b");
+            let v = Value::Str(Arc::from(s.as_str()));
+            assert_eq!(Value::decode(&v.encode()), Some(v));
+        }
+        let del = Value::Str(Arc::from("a\u{7f}b"));
+        assert_eq!(Value::decode(&del.encode()), Some(del));
+        // The wire-dangerous controls must never appear raw in an encoding:
+        // the WAL is newline-framed and space/colon separated.
+        for c in ['\n', '\r', '\t', ' ', ':'] {
+            let v = Value::Str(Arc::from(format!("a{c}b").as_str()));
+            let enc = v.encode();
+            assert!(
+                !enc.get(1..).unwrap_or("").contains(c),
+                "raw separator {c:?} leaked into encoding: {enc:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn codec_str_escapes_newline_carriage_return_and_tab() {
+        let v = Value::Str(Arc::from("a\nb\rc\td"));
+        assert_eq!(v.encode(), "sa%0Ab%0Dc%09d");
+        assert_eq!(Value::decode("sa%0Ab%0Dc%09d"), Some(v));
+    }
+
+    #[test]
+    fn codec_str_encoding_never_contains_a_line_break() {
+        // The WAL is newline-framed: a raw '\n' or '\r' inside an encoded
+        // value would silently corrupt records on replay.
+        let v = Value::Str(Arc::from("row1\nrow2\rrow3\tend"));
+        let enc = v.encode();
+        assert!(!enc.contains('\n'));
+        assert!(!enc.contains('\r'));
     }
 
     #[hegel::test]

@@ -10,20 +10,22 @@ PyO3 and built with maturin.
 
 ## Install
 
-Use [`uv`](https://docs.astral.sh/uv/).
+The distribution is `tau-engine`. The import name is `tau`. Use
+[`uv`](https://docs.astral.sh/uv/).
 
 ```sh
 uv venv
-uv pip install tau
+uv pip install tau-engine
 ```
 
 To install from a built wheel:
 
 ```sh
-uv pip install dist/tau-*.whl
+uv pip install dist/tau_engine-*.whl
 ```
 
-`tau` is not yet published to PyPI. Build the wheel first.
+Wheels are stable-ABI (`abi3`, CPython 3.9 and newer): one wheel per OS and
+architecture. An sdist is published for other platforms.
 
 ## Build from source
 
@@ -35,9 +37,11 @@ uv sync
 uv run maturin develop
 ```
 
-`pyproject.toml` sets `module-name = "tau"`. The `extension-module` feature is
-on for wheels and off for `cargo` checks. After `maturin develop`, add
-`--no-sync` to `uv run` so that uv does not replace the built extension.
+`pyproject.toml` sets `module-name = "tau"`, so the wheel installs the
+`tau` module while the distribution stays `tau-engine`. The
+`extension-module` and `abi3` features are on for wheels and off for `cargo`
+checks. After `maturin develop`, add `--no-sync` to `uv run` so that uv does
+not replace the built extension.
 
 ## Quick start
 
@@ -71,6 +75,13 @@ Python `Tau` object is gone. There is no separate close call: dropping every
 
 Properties: `active`, `databases`, `lenses`, `is_in_transaction`.
 
+A `Lens` binds to the database that was active when it was created. Lens
+operations always target that database, even after `use_database`, and the
+caller's active cursor survives lens calls. libtau has no database-scoped
+entry point, so the bindings re-select the lens database around each call. A
+`use_database` racing inside that short window on another thread can still
+interleave; single-database engines are race-free.
+
 ## Lenses
 
 A `Lens` is a handle to one named lens.
@@ -92,7 +103,9 @@ Only a base lens accepts a write. A write through a derived lens raises
 `tau.TauError`.
 
 - `lens[t]` is `lens.at(t)`.
-- `lens[a:b]` is `lens.range(a, b)`.
+- `lens[a:b]` is `lens.range(a, b)`. A missing bound means the full time axis
+  (`start` defaults to `i64::MIN`, `stop` to `i64::MAX`). A slice step other
+  than `None` or `1` raises `TypeError`.
 
 ## Values and types
 
@@ -109,6 +122,12 @@ as ordinary Python scalars.
 temp.at(1800)                         # value, or None
 temp.at(1800, as_of=1_700_000_000_000)
 temp.at(1800, layer_id=1)
+```
+
+`as_of` and `layer_id` are mutually exclusive. Passing both raises
+`TypeError`.
+
+```python
 temp.at_nd([1800, 2], as_of=None)
 temp.range(0, 3600)                    # [(start, end, value), ...]
 temp.range(0, 3600, where=temp > 18, limit=10, offset=0)

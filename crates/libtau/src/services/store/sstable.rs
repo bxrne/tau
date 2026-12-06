@@ -33,7 +33,7 @@
 //! `gc_runs` (merging run *files*, not lens data) is a separate, space-driven
 //! pass gated by `run_gc_threshold`. Correctness never depends on it.
 //!
-//! # Run file format
+//! # Run file format (version 2)
 //!
 //! ```text
 //! header:  MAGIC "TAUR" (4) + VERSION (1) + FLAGS (1) + CRC32 (4, over magic+version+flags)
@@ -43,8 +43,13 @@
 //!            arity u8, arity * (lo i64 LE, hi i64 LE), value (Codec-encoded)
 //! footer:  lens_count u32 LE, then per lens: name, min_start i64 LE, max_end i64 LE,
 //!          count u32 LE, bloom_n_bits u32 LE, bloom_byte_len u32 LE, bloom bytes
-//! trailer: footer_len u32 LE (the last 4 bytes, so a reader seeks from EOF)
+//! trailer: crc32 (4, over header+body+footer) + footer_len u32 LE
+//!          (the last 8 bytes, so a reader derives both from EOF)
 //! ```
+//!
+//! The trailer CRC covers the whole file, so a truncated or bit-rotted run
+//! always fails decode with `InvalidData`; it never yields wrong values.
+//! Version 1 files (body and footer outside any checksum) are rejected.
 //!
 //! A run is skipped **without reading its body** when the footer proves the
 //! queried lens is absent, its `[min_start, max_end)` cannot cover the query,
@@ -72,19 +77,26 @@ use crate::services::store::layers::compact_layers;
 use crate::services::store::store::{Store, layers_get, scan_layers};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, BufWriter, Cursor, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufWriter, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 const RUN_MAGIC: &[u8] = b"TAUR";
-const RUN_VERSION: u8 = 1;
+const RUN_VERSION: u8 = 2;
 const MANIFEST_MAGIC: &[u8] = b"TAUM";
 const MANIFEST_VERSION: u8 = 1;
 const HEADER_LEN: usize = 4 + 1 + 1 + 4; // magic + version + flags + crc32
+/// Length of the run trailer: whole-file CRC32 + `footer_len`, both u32 LE.
+const RUN_TRAILER_LEN: usize = 8;
 const MAX_AXES: usize = 64;
 /// Upper bound on a decoded string / bloom filter length, guarding against a
 /// corrupted length prefix triggering an oversized allocation.
 const MAX_PREALLOC: usize = 1 << 24;
+/// Upper bound on a decoded bloom filter's bit count. Sized so no legitimate
+/// footer can exceed it (bloom bytes are capped by `MAX_PREALLOC`, which
+/// covers 8x more bits than this). Corrupted `n_bits` values above it are
+/// rejected instead of driving an oversized allocation.
+const MAX_BLOOM_BITS: usize = 1 << 27;
 
 // Primitive byte I/O, kept local to this module.
 
@@ -141,7 +153,7 @@ fn write_header(magic: &[u8], version: u8, flags: u8) -> Vec<u8> {
     header
 }
 
-fn read_header(f: &mut File, magic: &[u8], version: u8) -> io::Result<u8> {
+fn read_header<R: Read>(f: &mut R, magic: &[u8], version: u8) -> io::Result<u8> {
     let mut header = [0u8; HEADER_LEN];
     f.read_exact(&mut header)?;
     if header.get(0..4) != Some(magic) {
@@ -169,6 +181,17 @@ fn read_header(f: &mut File, magic: &[u8], version: u8) -> io::Result<u8> {
     Ok(flags)
 }
 
+/// fsync the directory holding `path` so a rename of `path` is itself
+/// durable: without it a crash can resurrect the old name (or lose the new
+/// one) even though `rename` returned.
+fn sync_parent_dir(path: &Path) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    File::open(parent)?.sync_data()
+}
+
 fn atomic_write(path: &Path, bytes: &[&[u8]]) -> io::Result<()> {
     let tmp = PathBuf::from(format!("{}.tmp", path.display()));
     {
@@ -177,8 +200,12 @@ fn atomic_write(path: &Path, bytes: &[&[u8]]) -> io::Result<()> {
             f.write_all(chunk)?;
         }
         f.flush()?;
+        // fsync the data before the rename: otherwise a crash can leave the
+        // renamed file with none of its contents on disk.
+        f.get_ref().sync_data()?;
     }
-    fs::rename(&tmp, path)
+    fs::rename(&tmp, path)?;
+    sync_parent_dir(path)
 }
 
 // bloom filter — point-miss rejection per lens per run
@@ -201,7 +228,10 @@ impl Bloom {
     }
 
     fn from_parts(n_bits: usize, bytes: &[u8]) -> Self {
-        let words = n_bits.div_ceil(64);
+        // Never trust `n_bits` for the allocation size: a corrupted count
+        // must not drive an oversized vector. Words beyond the stored bytes
+        // read as unset, and might_contain fails open for missing words.
+        let words = n_bits.div_ceil(64).min(bytes.len().div_ceil(8).max(1));
         let mut bits = vec![0u64; words];
         for (i, chunk) in bytes.chunks(8).enumerate() {
             if i >= words {
@@ -380,7 +410,13 @@ fn bloom_insert_interval(
     let mut b = first;
     while b <= last {
         bloom.insert(b);
-        b = b.saturating_add(1);
+        // checked_add exits when the interval ends at Timestamp::MAX: the
+        // final bucket is inserted, then the loop stops. A saturating add
+        // here would spin forever at b == last == i64::MAX.
+        let Some(next) = b.checked_add(1) else {
+            break;
+        };
+        b = next;
     }
 }
 
@@ -448,44 +484,78 @@ fn write_run<V: Codec>(
     let header = write_header(RUN_MAGIC, RUN_VERSION, 0);
     let footer_len = u32::try_from(footer.len())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "footer too large"))?;
-    atomic_write(path, &[&header, &body, &footer, &footer_len.to_le_bytes()])?;
+    // One CRC over header+body+footer, stored in the trailer next to
+    // footer_len, so a truncated or corrupted run never decodes.
+    let mut file_bytes = Vec::with_capacity(
+        header
+            .len()
+            .saturating_add(body.len())
+            .saturating_add(footer.len())
+            .saturating_add(RUN_TRAILER_LEN),
+    );
+    file_bytes.extend_from_slice(&header);
+    file_bytes.extend_from_slice(&body);
+    file_bytes.extend_from_slice(&footer);
+    let crc = checksum(&file_bytes);
+    file_bytes.extend_from_slice(&crc.to_le_bytes());
+    file_bytes.extend_from_slice(&footer_len.to_le_bytes());
+    atomic_write(path, &[file_bytes.as_slice()])?;
     Ok(stats)
 }
 
-fn read_run_footer(path: &Path) -> io::Result<HashMap<String, LensRunStats>> {
+/// Read and verify a whole run file: header, trailer CRC (over
+/// header+body+footer) and footer length. Returns the file content with the
+/// trailer stripped plus the footer length locating the footer inside it.
+fn read_run_file(path: &Path) -> io::Result<(Vec<u8>, usize)> {
     let mut f = File::open(path)?;
-    let _flags = read_header(&mut f, RUN_MAGIC, RUN_VERSION)?;
-    let file_len = f.metadata()?.len();
-    let header_len = u64::try_from(HEADER_LEN).unwrap_or(0);
-    let Some(min_len) = header_len.checked_add(4) else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "run file too short",
-        ));
-    };
-    if file_len < min_len {
+    let mut raw = Vec::new();
+    f.read_to_end(&mut raw)?;
+    let min_len = HEADER_LEN.saturating_add(RUN_TRAILER_LEN);
+    if raw.len() < min_len {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "run file too short",
         ));
     }
-    f.seek(SeekFrom::End(-4))?;
-    let footer_len = u64::from(read_u32(&mut f)?);
-    if footer_len > file_len.saturating_sub(header_len).saturating_sub(4) {
+    {
+        let mut cur = Cursor::new(raw.as_slice());
+        let _flags = read_header(&mut cur, RUN_MAGIC, RUN_VERSION)?;
+    }
+    let split = raw.len().saturating_sub(RUN_TRAILER_LEN);
+    let (content, trailer) = raw.split_at(split);
+    let (crc_b, len_b) = trailer.split_at(4);
+    let stored_crc = u32::from_le_bytes(
+        crc_b
+            .try_into()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid run trailer"))?,
+    );
+    if checksum(content) != stored_crc {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "run checksum mismatch",
+        ));
+    }
+    let footer_len =
+        usize::try_from(u32::from_le_bytes(len_b.try_into().map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "invalid run trailer")
+        })?))
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "footer too large"))?;
+    if footer_len > content.len().saturating_sub(HEADER_LEN) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "invalid run footer length",
         ));
     }
-    let offset = i64::try_from(footer_len)
-        .unwrap_or(i64::MAX)
-        .saturating_add(4);
-    f.seek(SeekFrom::End(offset.saturating_neg()))?;
-    let footer_size = usize::try_from(footer_len)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "footer too large"))?;
-    let mut footer_bytes = vec![0u8; footer_size];
-    f.read_exact(&mut footer_bytes)?;
-    parse_footer(&footer_bytes)
+    let mut content = raw;
+    content.truncate(split);
+    Ok((content, footer_len))
+}
+
+fn read_run_footer(path: &Path) -> io::Result<HashMap<String, LensRunStats>> {
+    let (content, footer_len) = read_run_file(path)?;
+    let start = content.len().saturating_sub(footer_len);
+    let footer = content.get(start..).unwrap_or(&[]);
+    parse_footer(footer)
 }
 
 fn parse_footer(bytes: &[u8]) -> io::Result<HashMap<String, LensRunStats>> {
@@ -505,6 +575,12 @@ fn parse_footer(bytes: &[u8]) -> io::Result<HashMap<String, LensRunStats>> {
                 "bloom filter too large",
             ));
         }
+        if n_bits > MAX_BLOOM_BITS || n_bits > blen.saturating_mul(64) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "bloom filter n_bits out of range",
+            ));
+        }
         let mut bloom_bytes = vec![0u8; blen];
         cur.read_exact(&mut bloom_bytes)?;
         out.insert(
@@ -521,40 +597,12 @@ fn parse_footer(bytes: &[u8]) -> io::Result<HashMap<String, LensRunStats>> {
 }
 
 fn read_run_entries<V: Codec>(path: &Path) -> io::Result<Vec<RunEntry<V>>> {
-    let mut f = File::open(path)?;
-    let _flags = read_header(&mut f, RUN_MAGIC, RUN_VERSION)?;
-    let file_len = f.metadata()?.len();
-    f.seek(SeekFrom::End(-4))?;
-    let footer_len = u64::from(read_u32(&mut f)?);
-    let body_start = u64::try_from(HEADER_LEN).unwrap_or(0);
-    let Some(overhead) = footer_len
-        .checked_add(4)
-        .and_then(|v| v.checked_add(body_start))
-    else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid run layout",
-        ));
-    };
-    if overhead > file_len {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid run layout",
-        ));
-    }
-    let body_end = file_len.saturating_sub(4).saturating_sub(footer_len);
-    if body_end < body_start {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid run layout",
-        ));
-    }
-    f.seek(SeekFrom::Start(body_start))?;
-    let body_size = usize::try_from(body_end.saturating_sub(body_start))
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "run body too large"))?;
-    let mut body_bytes = vec![0u8; body_size];
-    f.read_exact(&mut body_bytes)?;
-    let mut cur = Cursor::new(body_bytes);
+    let (content, footer_len) = read_run_file(path)?;
+    let body_end = content.len().saturating_sub(footer_len);
+    let body = content
+        .get(HEADER_LEN..body_end)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid run layout"))?;
+    let mut cur = Cursor::new(body);
     let count = usize::try_from(read_u32(&mut cur)?).unwrap_or(usize::MAX);
     let mut out = Vec::with_capacity(count.min(1 << 16));
     for _ in 0..count {
@@ -712,6 +760,10 @@ struct SstableInner<V> {
     /// signal `Store::append` checks against `compact_threshold`. See the
     /// module doc's "Compaction trigger" section. Persisted (manifest).
     layer_count: HashMap<String, usize>,
+    /// Run files that failed to decode and were silently skipped by reads
+    /// (`layers`/`scan`/`get` keep serving the remaining data). Drained via
+    /// [`Sstable::take_corruption_log`] so partial data has a loud signal.
+    corruption_log: Mutex<Vec<String>>,
 }
 
 /// On-disk `SSTable` + MVCC store. See the module docs for the format and design.
@@ -768,6 +820,7 @@ impl<V: Clone + PartialEq + Codec> Sstable<V> {
                 next_run_id: data.next_run_id.max(1),
                 absorbed: HashMap::default(),
                 layer_count: data.layer_counts.into_iter().collect(),
+                corruption_log: Mutex::new(Vec::new()),
             }
         } else {
             SstableInner {
@@ -779,6 +832,7 @@ impl<V: Clone + PartialEq + Codec> Sstable<V> {
                 next_run_id: 1,
                 absorbed: HashMap::default(),
                 layer_count: HashMap::default(),
+                corruption_log: Mutex::new(Vec::new()),
             }
         };
         let store = Self {
@@ -804,6 +858,39 @@ impl<V: Clone + PartialEq + Codec> Sstable<V> {
 
     pub const fn set_run_gc_threshold(&mut self, n: usize) {
         self.run_gc_threshold = n;
+    }
+
+    /// Drain the record of run files that failed to decode and were silently
+    /// skipped by reads. Empty when no corruption was observed. Backends
+    /// without run files default to empty via [`Store::take_corruption_log`].
+    #[must_use]
+    pub fn take_corruption_log(&self) -> Vec<String> {
+        self.inner
+            .read()
+            .ok()
+            .and_then(|g| {
+                g.corruption_log
+                    .lock()
+                    .ok()
+                    .map(|mut l| std::mem::take(&mut *l))
+            })
+            .unwrap_or_default()
+    }
+    /// Record a run-read failure for [`Self::take_corruption_log`]. The read
+    /// itself still skips the bad run: partial data keeps flowing, but the
+    /// signal is kept instead of being dropped on the floor.
+    fn note_run_corruption(
+        inner: &SstableInner<V>,
+        run: &RunHandle<V>,
+        lens: &str,
+        err: &io::Error,
+    ) {
+        if let Ok(mut log) = inner.corruption_log.lock() {
+            log.push(format!(
+                "run {} (lens {lens:?}) read failed, skipped: {err}",
+                run.path.display()
+            ));
+        }
     }
 
     fn persist_manifest_locked(&self, inner: &SstableInner<V>) -> io::Result<()> {
@@ -869,12 +956,16 @@ impl<V: Clone + PartialEq + Codec> Sstable<V> {
     /// section): merge *every* physical fragment of `lens` — every
     /// not-yet-absorbed run plus the current memtable — into the canonical
     /// per-generation result, replace the memtable entry with it, and record
-    /// the new total in `layer_count[lens]`. Runs actually pulled in have
-    /// their ids recorded in `absorbed[lens]` and the lens's epoch bumped, so
-    /// their now-redundant physical entries are ignored on read (reusing the
-    /// same epoch mechanism `drop_lens` uses to shadow pre-drop data); a pure
-    /// memtable-only consolidation (no runs yet, or all already absorbed)
-    /// does neither, since there is nothing to invalidate.
+    /// the new total in `layer_count[lens]`.
+    ///
+    /// When runs are absorbed, the merged layers are first written as a new
+    /// run file at the post-bump epoch; only then does the manifest record
+    /// the epoch bump, the absorbed ids and the new run id. A crash before
+    /// the manifest update leaves the new run orphaned (the manifest ignores
+    /// it) and the absorbed runs still readable at the old epoch, so no
+    /// state is ever lost. A pure memtable-only consolidation (no runs yet,
+    /// or all already absorbed) bumps nothing, since there is nothing to
+    /// invalidate.
     ///
     /// Called from exactly one place — [`Store::append`], when
     /// `layer_count[lens]` crosses `compact_threshold` — so a lens's
@@ -918,15 +1009,59 @@ impl<V: Clone + PartialEq + Codec> Sstable<V> {
         layers.sort_by_key(|l| (l.written_at, l.id));
         compact_layers(&mut layers);
 
-        if !absorbed_ids.is_empty() {
-            inner
-                .absorbed
-                .entry(lens.to_string())
-                .or_default()
-                .extend(absorbed_ids);
-            let bump = inner.lens_epoch.entry(lens.to_string()).or_insert(0);
-            *bump = bump.saturating_add(1);
+        if absorbed_ids.is_empty() {
+            inner.layer_count.insert(lens.to_string(), layers.len());
+            inner.memtable.insert(lens.to_string(), Arc::from(layers));
+            return self.persist_manifest_locked(inner);
         }
+
+        // Runs were absorbed: make the merged state durable BEFORE the
+        // manifest records the epoch bump that shadows those runs. Without
+        // this the merged data would live only in the volatile memtable, and
+        // a crash would lose it while the bump (also persisted here) makes
+        // the old runs' copies unreadable.
+        let new_epoch = epoch.saturating_add(1);
+        let mut entries: Vec<RunEntry<V>> = Vec::new();
+        for layer in &layers {
+            for tau in layer.taus.iter() {
+                entries.push(RunEntry {
+                    lens: lens.to_string(),
+                    layer_id: layer.id,
+                    written_at: layer.written_at,
+                    epoch: new_epoch,
+                    coords: tau.coords.iter().map(|b| (b.lo, b.hi)).collect(),
+                    value: tau.value.clone(),
+                });
+            }
+        }
+        let new_run_id = if entries.is_empty() {
+            None
+        } else {
+            entries.sort_by_key(Self::entry_sort_key);
+            let id = inner.next_run_id;
+            inner.next_run_id = inner.next_run_id.saturating_add(1);
+            let path = Self::run_path(&self.base, id);
+            let stats = write_run(&path, &entries)?;
+            inner.runs.push(RunHandle {
+                id,
+                path,
+                stats,
+                body: RwLock::new(None),
+            });
+            Some(id)
+        };
+
+        {
+            let bumped = inner.absorbed.entry(lens.to_string()).or_default();
+            bumped.extend(absorbed_ids.iter().copied());
+            if let Some(id) = new_run_id {
+                // The new run holds exactly the consolidated state: never fold
+                // it back into this lens's memtable again.
+                bumped.insert(id);
+            }
+        }
+        let bump = inner.lens_epoch.entry(lens.to_string()).or_insert(0);
+        *bump = new_epoch;
         inner.layer_count.insert(lens.to_string(), layers.len());
         inner.memtable.insert(lens.to_string(), Arc::from(layers));
         self.persist_manifest_locked(inner)
@@ -1111,11 +1246,13 @@ impl<V: Clone + PartialEq + Codec + Send + Sync + 'static> Store<V> for Sstable<
             {
                 continue;
             }
-            let Ok(layers) = Self::run_layers_for(run, lens, epoch) else {
-                continue;
-            };
-            if let Some(v) = layers_get(&layers, coords, as_of) {
-                return Some(v);
+            match Self::run_layers_for(run, lens, epoch) {
+                Ok(layers) => {
+                    if let Some(v) = layers_get(&layers, coords, as_of) {
+                        return Some(v);
+                    }
+                }
+                Err(e) => Self::note_run_corruption(&inner, run, lens, &e),
             }
         }
         None
@@ -1147,8 +1284,9 @@ impl<V: Clone + PartialEq + Codec + Send + Sync + 'static> Store<V> for Sstable<
             if stats.count == 0 || stats.max_end <= start || stats.min_start >= end {
                 continue;
             }
-            if let Ok(layers) = Self::run_layers_for(run, lens, epoch) {
-                combined.extend(layers);
+            match Self::run_layers_for(run, lens, epoch) {
+                Ok(layers) => combined.extend(layers),
+                Err(e) => Self::note_run_corruption(&inner, run, lens, &e),
             }
         }
         if let Some(mem) = inner.memtable.get(lens) {
@@ -1165,8 +1303,9 @@ impl<V: Clone + PartialEq + Codec + Send + Sync + 'static> Store<V> for Sstable<
         let epoch = *inner.lens_epoch.get(lens).unwrap_or(&0);
         let mut out: Vec<Layer<V>> = Vec::new();
         for run in &inner.runs {
-            if let Ok(layers) = Self::run_layers_for(run, lens, epoch) {
-                out.extend(layers);
+            match Self::run_layers_for(run, lens, epoch) {
+                Ok(layers) => out.extend(layers),
+                Err(e) => Self::note_run_corruption(&inner, run, lens, &e),
             }
         }
         if let Some(mem) = inner.memtable.get(lens) {
@@ -1226,6 +1365,13 @@ impl<V: Clone + PartialEq + Codec + Send + Sync + 'static> Store<V> for Sstable<
             Some(n) => self.lens_compact.insert(lens.to_string(), n),
             None => self.lens_compact.remove(lens),
         };
+    }
+
+    fn take_corruption_log(&self) -> Vec<String> {
+        // Path must stay `Sstable::` here: `Self::` would resolve to this
+        // same trait method and recurse forever.
+        #[allow(clippy::use_self)]
+        Sstable::take_corruption_log(self)
     }
 }
 
@@ -1385,6 +1531,225 @@ mod tests {
                 sst_sum, mem_sum,
                 "op {i}: REDUCE x 0 {probe_end} USING sum diverged (sstable={sst_sum} inmemory={mem_sum})"
             );
+        }
+    }
+
+    /// A run's bloom interval insert must terminate when the interval ends
+    /// at `Timestamp::MAX`, both with the width a run writer would derive
+    /// and with the degenerate width 1 where the last bucket index itself is
+    /// `i64::MAX`.
+    #[test]
+    fn bloom_insert_interval_terminates_at_extremes() {
+        let mut bloom = Bloom::new(4);
+        let width = bloom_bucket_width(Timestamp::MIN, Timestamp::MAX);
+        bloom_insert_interval(
+            &mut bloom,
+            Timestamp::MIN,
+            Timestamp::MAX,
+            Timestamp::MIN,
+            width,
+        );
+        assert!(bloom.might_contain(0));
+
+        // lo = MAX-2, hi = MAX with width 1 and a negative min_start makes
+        // both bucket indexes saturate to i64::MAX: the final bucket is
+        // inserted, then the checked add exits. The old saturating_add loop
+        // spun forever here.
+        let mut bloom = Bloom::new(4);
+        bloom_insert_interval(
+            &mut bloom,
+            Timestamp::MAX.saturating_sub(2),
+            Timestamp::MAX,
+            -5,
+            1,
+        );
+        assert!(bloom.might_contain(Timestamp::MAX));
+
+        let mut bloom = Bloom::new(4);
+        bloom_insert_interval(
+            &mut bloom,
+            Timestamp::MIN,
+            Timestamp::MIN.saturating_add(1),
+            0,
+            1,
+        );
+        assert!(bloom.might_contain(Timestamp::MIN));
+    }
+
+    #[hegel::test]
+    fn pbt_corrupt_run_is_skipped_and_recorded_in_corruption_log(tc: TestCase) {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("sst");
+        let mut sst: Sstable<i32> = Sstable::open(&base).unwrap();
+        let start = tc.draw(gs::integers::<i64>().min_value(0).max_value(100));
+        let value = tc.draw(gs::integers::<i32>());
+        sst.append(
+            "x",
+            layer(1, &[(start, start.saturating_add(10), value)], 0),
+        )
+        .unwrap();
+        sst.checkpoint_flush().unwrap();
+
+        // Corrupt one body byte so the whole-file CRC fails on decode.
+        let runs: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(std::result::Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".run."))
+            .collect();
+        assert_eq!(runs.len(), 1, "one run file must exist");
+        let run_path = runs[0].path();
+        let mut bytes = fs::read(&run_path).unwrap();
+        let Some(slot) = bytes.get_mut(HEADER_LEN.saturating_add(2)) else {
+            panic!("run body too short to corrupt");
+        };
+        *slot = slot.wrapping_add(1);
+        fs::write(&run_path, &bytes).unwrap();
+
+        // Reads skip the bad run (memtable is empty after the flush) and the
+        // failure is recorded instead of silently dropped.
+        assert_eq!(sst.at("x", start.saturating_add(5)), None);
+        assert!(sst.layers("x").unwrap().is_empty());
+        let log = sst.take_corruption_log();
+        assert!(!log.is_empty(), "the skipped run must be recorded");
+        assert!(
+            log[0].contains('x'),
+            "the record must name the lens: {log:?}"
+        );
+        assert!(
+            sst.take_corruption_log().is_empty(),
+            "taking the log must drain it"
+        );
+    }
+
+    /// Crash-safety of `consolidate_lens`: after a checkpoint puts data into
+    /// a run and enough appends cross the threshold, the consolidated state
+    /// must be durable BEFORE the manifest records the epoch bump. Simulate
+    /// the crash by dropping the store (memtable lost) and reopening, then
+    /// verify the full history against the raw appended layers, both for
+    /// plain newest-wins values and for `AS OF` generation visibility.
+    ///
+    /// Stamps are monotone non-decreasing (`compact_layers`' contract) with
+    /// every second append sharing a generation, so same-generation appends
+    /// always merge and the absorbing consolidation fires quickly. The loop
+    /// stops at the append whose consolidation absorbed the checkpointed run:
+    /// that is exactly the state the durability fix must protect.
+    #[hegel::test]
+    fn pbt_consolidated_lens_survives_crash_reopen(tc: TestCase) {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("sst");
+        let threshold = tc.draw(gs::integers::<usize>().min_value(1).max_value(3));
+        let mut sst: Sstable<i32> = Sstable::open(&base).unwrap();
+        sst.set_compact_threshold(threshold);
+        sst.set_run_gc_threshold(1024);
+        let count_runs = || {
+            fs::read_dir(dir.path())
+                .unwrap()
+                .filter_map(std::result::Result::ok)
+                .filter(|e| e.file_name().to_string_lossy().contains(".run."))
+                .count()
+        };
+
+        // Corrections: every append rewrites the full [0, 100) span with a
+        // fresh value; appends come in same-generation pairs.
+        let mut raw: Vec<Layer<i32>> = Vec::new();
+        let mut id = 0u64;
+        let mut idx = 0usize;
+        let mut stamp = 0i64;
+        let n_pre = tc.draw(gs::integers::<usize>().min_value(1).max_value(3));
+        for _ in 0..n_pre {
+            if idx > 0 && idx.is_multiple_of(2) {
+                stamp = stamp.saturating_add(10);
+            }
+            idx += 1;
+            id = id.saturating_add(1);
+            let l = layer(id, &[(0, 100, i32::try_from(id).unwrap_or(0))], stamp);
+            raw.push(l.clone());
+            sst.append("x", l).unwrap();
+        }
+        sst.checkpoint_flush().unwrap();
+        let baseline_runs = count_runs();
+
+        // Cross the threshold; the absorbing consolidation adds a run.
+        while count_runs() == baseline_runs {
+            if idx > 0 && idx.is_multiple_of(2) {
+                stamp = stamp.saturating_add(10);
+            }
+            idx += 1;
+            id = id.saturating_add(1);
+            let l = layer(id, &[(0, 100, i32::try_from(id).unwrap_or(0))], stamp);
+            raw.push(l.clone());
+            sst.append("x", l).unwrap();
+        }
+
+        // Crash: the memtable is lost, only runs and the manifest survive.
+        drop(sst);
+        let reopened: Sstable<i32> = Sstable::open(&base).unwrap();
+
+        let probes = [-1, 0, 25, 50, 99, 100];
+        let as_ofs = [None, Some(5), Some(10), Some(15), Some(20), Some(25)];
+        for &probe in &probes {
+            for &as_of in &as_ofs {
+                assert_eq!(
+                    reopened.get("x", &[probe], as_of),
+                    layers_get(&raw, &[probe], as_of),
+                    "probe {probe} as_of {as_of:?} diverged from the raw layer history"
+                );
+            }
+        }
+    }
+
+    /// Overlapping corrections across generations, with random checkpoints
+    /// forcing run boundaries: `get` with and without `AS OF` must match a
+    /// plain newest-wins sweep over the raw appended layers. Stamps are
+    /// monotone non-decreasing (`compact_layers`' contract) with random
+    /// repeats, so some appends correct earlier ones inside one generation.
+    #[hegel::test]
+    fn pbt_get_with_corrections_and_as_of_matches_reference(tc: TestCase) {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("sst");
+        let threshold = tc.draw(gs::integers::<usize>().min_value(1).max_value(4));
+        let mut sst: Sstable<i32> = Sstable::open(&base).unwrap();
+        sst.set_compact_threshold(threshold);
+        sst.set_run_gc_threshold(1024);
+
+        let n = tc.draw(gs::integers::<usize>().min_value(1).max_value(25));
+        let mut raw: Vec<Layer<i32>> = Vec::new();
+        let mut stamp = 0i64;
+        for i in 0..n {
+            let start = tc.draw(gs::integers::<i64>().min_value(0).max_value(80));
+            let width = tc.draw(gs::integers::<i64>().min_value(1).max_value(20));
+            let value = tc.draw(gs::integers::<i32>());
+            if i > 0 && tc.draw(gs::booleans()) {
+                stamp = stamp.saturating_add(10);
+            }
+            let l = layer(
+                u64::try_from(i).unwrap_or(0).saturating_add(1),
+                &[(start, start.saturating_add(width), value)],
+                stamp,
+            );
+            raw.push(l.clone());
+            sst.append("x", l).unwrap();
+            if tc.draw(gs::booleans()) {
+                sst.checkpoint_flush().unwrap();
+            }
+        }
+
+        let probes = [-1, 0, 25, 50, 79, 99, 100];
+        let mut as_ofs = vec![None];
+        as_ofs.extend((0..=n).map(|g| Some(i64::try_from(g).unwrap_or(0).saturating_mul(10))));
+        for &probe in &probes {
+            assert_eq!(
+                sst.get("x", &[probe], None),
+                layers_get(&raw, &[probe], None),
+                "newest-wins diverged at {probe}"
+            );
+            for &as_of in &as_ofs {
+                assert_eq!(
+                    sst.get("x", &[probe], as_of),
+                    layers_get(&raw, &[probe], as_of),
+                    "AS OF {as_of:?} diverged at {probe}"
+                );
+            }
         }
     }
 }

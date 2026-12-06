@@ -85,6 +85,16 @@ pub fn eval_expr(state: &DbState, expr: &Expr, t: Timestamp) -> Result<Option<Va
         }
         Expr::Binary { op, lhs, rhs } => {
             let left = eval_expr(state, lhs, t)?;
+            // Short-circuit: Or with a true left and And with a false left
+            // never evaluate the right operand, so an erroring right side
+            // (e.g. a divide by zero) stays unobserved. Null/missing and
+            // non-bool lefts fall through to the strict path below.
+            if *op == BinOp::Or && matches!(left, Some(Value::Bool(true))) {
+                return Ok(Some(Value::Bool(true)));
+            }
+            if *op == BinOp::And && matches!(left, Some(Value::Bool(false))) {
+                return Ok(Some(Value::Bool(false)));
+            }
             let right = eval_expr(state, rhs, t)?;
             match (left, right) {
                 (Some(a), Some(b)) => apply_binary(*op, a, b).map(Some),
@@ -149,14 +159,28 @@ pub fn apply_int_binary_op(op: BinOp, x: i64, y: i64) -> Result<Value, ExecError
         Add => Value::Int(x.wrapping_add(y)),
         Sub => Value::Int(x.wrapping_sub(y)),
         Mul => Value::Int(x.wrapping_mul(y)),
-        Div => Value::Int(
-            x.checked_div(y)
-                .ok_or_else(|| ExecError::InvalidExpr("divide by zero".into()))?,
-        ),
-        Mod => Value::Int(
-            x.checked_rem(y)
-                .ok_or_else(|| ExecError::InvalidExpr("modulo by zero".into()))?,
-        ),
+        Div => {
+            // i64::MIN / -1 overflows; report it distinctly from a zero divisor.
+            if x == i64::MIN && y == -1 {
+                return Err(ExecError::InvalidExpr(
+                    "integer overflow in division".into(),
+                ));
+            }
+            Value::Int(
+                x.checked_div(y)
+                    .ok_or_else(|| ExecError::InvalidExpr("divide by zero".into()))?,
+            )
+        }
+        Mod => {
+            // i64::MIN % -1 overflows in Rust's rem definition.
+            if x == i64::MIN && y == -1 {
+                return Err(ExecError::InvalidExpr("integer overflow in modulo".into()));
+            }
+            Value::Int(
+                x.checked_rem(y)
+                    .ok_or_else(|| ExecError::InvalidExpr("modulo by zero".into()))?,
+            )
+        }
         Lt => Value::Bool(x < y),
         LtEq => Value::Bool(x <= y),
         Gt => Value::Bool(x > y),
@@ -542,7 +566,13 @@ pub fn agg_sum(segments: &[(i64, Value)]) -> Result<Value, ExecError> {
         match v {
             Value::Int(i) => match &mut float_sum {
                 Some(f) => *f += int_to_f64(*i),
-                None => int_sum = int_sum.wrapping_add(*i),
+                None => {
+                    // Checked: a silently wrapped sum would corrupt the
+                    // aggregate after overflow.
+                    int_sum = int_sum
+                        .checked_add(*i)
+                        .ok_or_else(|| ExecError::InvalidExpr("integer overflow in sum".into()))?;
+                }
             },
             Value::Float(f) => {
                 let base = float_sum.get_or_insert_with(|| int_to_f64(int_sum));
@@ -944,5 +974,77 @@ mod tests {
         let t = tc.draw(gs::integers::<i64>().min_value(100).max_value(1_000_000));
         let layers = vec![Layer::new(1, vec![Tau::new(0, 10, Value::Int(1))])];
         assert_eq!(at_layers(&layers, t), None);
+    }
+
+    #[test]
+    fn int_div_min_div_minus_one_reports_overflow_not_zero_divisor() {
+        let err =
+            apply_int_binary_op(BinOp::Div, i64::MIN, -1).expect_err("i64::MIN / -1 overflows");
+        assert!(err.to_string().contains("integer overflow in division"));
+    }
+
+    #[test]
+    fn int_mod_min_rem_minus_one_reports_overflow_not_zero_divisor() {
+        let err =
+            apply_int_binary_op(BinOp::Mod, i64::MIN, -1).expect_err("i64::MIN % -1 overflows");
+        assert!(err.to_string().contains("integer overflow in modulo"));
+    }
+
+    #[test]
+    fn int_div_by_zero_still_reports_zero_divisor() {
+        let x = 42i64;
+        let err = apply_int_binary_op(BinOp::Div, x, 0).expect_err("divide by zero");
+        assert!(err.to_string().contains("divide by zero"));
+    }
+
+    #[test]
+    fn agg_sum_i64_max_values_error_instead_of_wrapping() {
+        let segs: Vec<(i64, Value)> = vec![(1, Value::Int(i64::MAX)), (1, Value::Int(1))];
+        let err = agg_sum(&segs).expect_err("i64::MAX + 1 overflows");
+        assert!(err.to_string().contains("integer overflow in sum"));
+        // The mirror direction wraps the other way.
+        let segs_min: Vec<(i64, Value)> = vec![(1, Value::Int(i64::MIN)), (1, Value::Int(-1))];
+        assert!(agg_sum(&segs_min).is_err());
+    }
+
+    #[test]
+    fn agg_sum_small_ints_still_sum() {
+        let segs: Vec<(i64, Value)> = vec![(1, Value::Int(2)), (1, Value::Int(3))];
+        assert_eq!(agg_sum(&segs), Ok(Value::Int(5)));
+    }
+
+    #[test]
+    fn or_short_circuits_on_true_left() {
+        let state = make_int_state("x", &[]);
+        let one_div_zero = Expr::binary(BinOp::Div, Value::Int(1), Value::Int(0));
+        let expr = Expr::binary(BinOp::Or, Value::Bool(true), one_div_zero);
+        // The right operand would error if evaluated; it must not be.
+        assert_eq!(eval_expr(&state, &expr, 0), Ok(Some(Value::Bool(true))));
+    }
+
+    #[test]
+    fn and_short_circuits_on_false_left() {
+        let state = make_int_state("x", &[]);
+        let one_div_zero = Expr::binary(BinOp::Div, Value::Int(1), Value::Int(0));
+        let expr = Expr::binary(BinOp::And, Value::Bool(false), one_div_zero);
+        assert_eq!(eval_expr(&state, &expr, 0), Ok(Some(Value::Bool(false))));
+    }
+
+    #[test]
+    fn or_still_evaluates_right_when_left_is_false() {
+        let state = make_int_state("x", &[]);
+        let one_div_zero = Expr::binary(BinOp::Div, Value::Int(1), Value::Int(0));
+        let expr = Expr::binary(BinOp::Or, Value::Bool(false), one_div_zero);
+        // No short-circuit applies: the erroring right operand surfaces.
+        assert!(eval_expr(&state, &expr, 0).is_err());
+    }
+
+    #[test]
+    fn and_null_left_keeps_existing_strict_semantics() {
+        let state = make_int_state("x", &[]);
+        // Null is not a short-circuit value: the strict path still applies
+        // and reports the type error, exactly as before short-circuiting.
+        let expr = Expr::binary(BinOp::And, Value::Null, Value::Bool(true));
+        assert!(eval_expr(&state, &expr, 0).is_err());
     }
 }

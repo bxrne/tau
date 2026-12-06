@@ -93,9 +93,12 @@ uv run --no-sync pytest
 ```
 
 They cover scalar round trips (including the `bool` versus `int` distinction
-and numpy scalars), corrections and `as_of`, range versus point lookups, lens
-indexing, derived versus materialised lenses, transactions, WAL reopen, backup
-and restore, fault injection and multi-dimensional lenses.
+and numpy scalars), corrections and `as_of`, range versus point lookups, slice
+indexing versus `range` (including `None` bounds and step rejection), the
+`as_of`/`layer_id` mutual exclusion, lens database binding under
+`use_database` (including a threaded single-database race test), derived
+versus materialised lenses, transactions, WAL reopen, backup and restore,
+fault injection and multi-dimensional lenses.
 
 ## What each layer catches
 

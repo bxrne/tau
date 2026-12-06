@@ -3,7 +3,7 @@ requires = ["maturin>=1.0,<2.0"]
 build-backend = "maturin"
 
 [project]
-name = "tau"
+name = "tau-engine"
 description = "Python bindings to embed the Tau bitemporal time-series engine."
 readme = "README.md"
 requires-python = ">=3.9"
@@ -15,7 +15,7 @@ dev = ["maturin>=1.0,<2.0", "ruff", "ty", "pytest", "hypothesis", "numpy"]
 
 [tool.maturin]
 module-name = "tau"
-features = ["extension-module"]
+features = ["extension-module", "abi3"]
 include = ["tau.pyi"]
 
 [tool.ruff]

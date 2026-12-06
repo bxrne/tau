@@ -213,12 +213,27 @@ impl Tau {
         self.db.start_transaction()
     }
 
-    /// Commit the active transaction atomically.
+    /// Commit the active transaction.
+    ///
+    /// Two phases. First every buffered operation is validated against the
+    /// current state (with the earlier buffered operations overlaid): lens
+    /// existence, declared type, arity, interval validity and expression
+    /// checks. A validation failure returns the error with nothing applied -
+    /// the rollback semantics hold for the whole buffer, not per operation.
+    /// The validated operations are then applied in order.
+    ///
+    /// A residual failure during the apply phase (a WAL I/O error, or a
+    /// concurrent mutation between the two phases) returns
+    /// [`ExecError::CommitIncomplete`], whose message states that the
+    /// operations before the failing one were already applied. A failure of
+    /// the very first operation returns its error unchanged because nothing
+    /// was applied.
     ///
     /// # Errors
     ///
-    /// Returns [`ExecError::NoActiveTransaction`] when none is open, and the
-    /// error of the first buffered operation that fails.
+    /// Returns [`ExecError::NoActiveTransaction`] when none is open, the
+    /// validation error of the first invalid buffered operation, or
+    /// [`ExecError::CommitIncomplete`] on a mid-commit apply failure.
     pub fn commit(&self) -> Result<(), ExecError> {
         self.db.commit()
     }
@@ -240,6 +255,12 @@ impl Tau {
 
     /// Run `f` inside a transaction: commits if `f` returns `Ok`, rolls back
     /// automatically if `f` returns `Err`.
+    ///
+    /// The commit validates the whole buffer before applying anything, so
+    /// both paths preserve all-or-nothing semantics: an `Err` from `f` rolls
+    /// the buffer back, and a validation error at commit applies nothing.
+    /// Only a WAL I/O failure mid-apply can leave a partial commit; that
+    /// surfaces as [`ExecError::CommitIncomplete`] (see [`Tau::commit`]).
     ///
     /// # Errors
     ///
@@ -323,6 +344,11 @@ impl Tau {
     }
 
     /// Create a materialised derived lens (`xderive`) auto-refreshed on source writes.
+    ///
+    /// On each write to a source lens, the dependent materialisations are
+    /// computed before anything is written; if a materialisation would fail
+    /// (an expression error on the new data), the whole write is rejected
+    /// with nothing written to the store or the WAL.
     ///
     /// # Errors
     ///
@@ -966,6 +992,103 @@ mod tests {
         );
         x.append(0, 10, v).unwrap();
         assert_eq!(x.at(5).unwrap(), Some(Value::Int(v)));
+    }
+
+    #[hegel::test]
+    fn pbt_engine_txn_validation_failure_applies_nothing(tc: TestCase) {
+        let engine = Tau::in_memory();
+        let x = engine.create_lens("x", Type::Int).unwrap();
+        let v = tc.draw(gs::integers::<i64>());
+        // Buffer a valid append followed by ops that fail validation at
+        // commit: an unknown lens, a type mismatch, and an overlapping batch.
+        engine.begin().unwrap();
+        x.append(0, 10, v).unwrap();
+        engine.lens("missing").append(0, 10, v).unwrap();
+        engine.lens("x").append(5, 15, v).unwrap();
+        let err = engine.commit().unwrap_err();
+        assert!(matches!(
+            err,
+            ExecError::UnknownLens(_) | ExecError::TypeMismatch { .. } | ExecError::InvalidRange
+        ));
+        // Rollback semantics hold for the whole buffer: nothing applied.
+        assert_eq!(x.at(5).unwrap(), None);
+        assert!(!engine.lenses().unwrap().contains(&"missing".to_string()));
+    }
+
+    #[hegel::test]
+    fn pbt_engine_commit_wal_failure_mid_commit_reports_partial(tc: TestCase) {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Tau::open_wal(dir.path().join("tau.wal")).unwrap();
+        let x = engine.create_lens("x", Type::Int).unwrap();
+        let v = tc.draw(gs::integers::<i64>());
+        engine.begin().unwrap();
+        x.append(0, 10, v).unwrap();
+        engine.create_lens("y", Type::Int).unwrap();
+        // Fail the second apply-phase WAL write: the first op (the append)
+        // succeeds, the second (the CREATE) fails.
+        engine.faults().arm_wal_write_failure(2);
+        let err = engine.commit().unwrap_err();
+        assert!(
+            matches!(err, ExecError::CommitIncomplete(_))
+                && err.to_string().contains("already applied"),
+            "expected CommitIncomplete, got {err:?}"
+        );
+        // The op before the failing one was applied; the failing one was not.
+        assert_eq!(x.at(5).unwrap(), Some(Value::Int(v)));
+        assert!(!engine.lenses().unwrap().contains(&"y".to_string()));
+        // The transaction is over: further mutations apply directly again.
+        x.append(10, 20, v).unwrap();
+        assert_eq!(x.at(15).unwrap(), Some(Value::Int(v)));
+    }
+
+    #[hegel::test]
+    fn pbt_engine_written_at_strictly_increasing_under_backwards_pinning(tc: TestCase) {
+        let engine = Tau::in_memory();
+        let x = engine.create_lens("x", Type::Int).unwrap();
+        let v = tc.draw(gs::integers::<i64>());
+        // Pin backwards and forwards between appends: issued written_at
+        // stamps must still be strictly increasing.
+        for (i, pin) in [1_000i64, 500, 1_000, 0, 2_000].iter().enumerate() {
+            engine.clock().set_fixed_now_ms(*pin);
+            x.append(0, 10, v.saturating_add(i64::try_from(i).unwrap_or(0)))
+                .unwrap();
+        }
+        let mut infos = x.history(None).unwrap();
+        infos.sort_by_key(|l| l.id);
+        for w in infos.windows(2) {
+            let [a, b] = w else { continue };
+            assert!(
+                b.written_at > a.written_at,
+                "written_at must strictly increase: {} -> {}",
+                a.written_at,
+                b.written_at
+            );
+        }
+    }
+
+    #[hegel::test]
+    fn pbt_engine_xderive_write_error_leaves_source_and_wal_untouched(tc: TestCase) {
+        let dir = tempfile::tempdir().unwrap();
+        let wal_path = dir.path().join("tau.wal");
+        let engine = Tau::open_wal(&wal_path).unwrap();
+        let src = engine.create_lens("src", Type::Int).unwrap();
+        let v = tc.draw(gs::integers::<i64>().min_value(-5).max_value(5));
+        src.append(0, 10, v).unwrap();
+        // 10 / (v - 10) is safe while v != 10; a later append of 10 makes
+        // the materialisation divide by zero.
+        let expr = src.expr() / (src.expr() - 10);
+        engine.xderive("inv", expr, Some((0, 100))).unwrap();
+        let err = src.append(20, 30, 10).unwrap_err();
+        assert!(err.to_string().contains("divide by zero"));
+        // Err implies nothing written: the source lens is unchanged...
+        assert_eq!(src.at(25).unwrap(), None);
+        // ...and the WAL still replays to the pre-failure state.
+        drop(engine);
+        let reopened = Tau::open_wal(&wal_path).unwrap();
+        let src2 = reopened.lens("src");
+        assert_eq!(src2.at(25).unwrap(), None);
+        assert_eq!(src2.at(5).unwrap(), Some(Value::Int(v)));
+        assert!(reopened.lenses().unwrap().contains(&"inv".to_string()));
     }
 
     #[hegel::test]

@@ -283,10 +283,51 @@ impl PyExpr {
 impl_expr_ops!(PyExpr);
 
 /// A named handle to one lens of an engine.
+///
+/// The lens binds to the database that was active when the handle was
+/// created. Every operation runs against that database, not against the
+/// engine's mutable active-database cursor.
 #[pyclass(name = "Lens", frozen)]
 struct PyLens {
     engine: Arc<Tau>,
     name: String,
+    /// Database the handle was created from. `None` when no database was
+    /// active at creation time, so the operation fails with
+    /// `NoActiveDatabase` like any other engine call.
+    db: Option<String>,
+}
+
+/// Run a lens operation against the database the handle was created from.
+///
+/// libtau resolves every lens call through the active-database cursor, and
+/// its public API has no database-scoped entry point. The closure therefore
+/// re-selects the bound database first, then restores the cursor the caller
+/// had chosen. libtau exposes no way to make the switch and the operation
+/// one atomic step, so a `use_database` racing inside that short window on
+/// another thread can still interleave. Single-database use is race-free.
+fn run_bound<T>(
+    engine: &Arc<Tau>,
+    db: Option<&str>,
+    name: &str,
+    op: impl FnOnce(libtau::Lens<'_>) -> Result<T, ExecError>,
+) -> Result<T, ExecError> {
+    let lens = engine.lens(name);
+    let Some(db) = db else {
+        return op(lens);
+    };
+    let prev = engine.active();
+    if prev.as_deref() == Some(db) {
+        return op(lens);
+    }
+    engine.use_database(db)?;
+    let result = op(engine.lens(name));
+    if let Some(prev) = prev {
+        // Best effort restore of the caller's cursor. The previous database
+        // may be gone if another thread dropped it concurrently; the
+        // operation result must win over that restore error.
+        let _ = engine.use_database(&prev);
+    }
+    result
 }
 
 #[pymethods]
@@ -305,27 +346,47 @@ impl PyLens {
     }
 
     fn __repr__(&self) -> String {
-        format!("Lens({:?})", self.name)
+        format!("Lens({:?}, db={:?})", self.name, self.db)
     }
 
     /// `lens[t]` is `lens.at(t)`. `lens[a:b]` is `lens.range(a, b)`.
+    ///
+    /// A missing bound means the full time axis: `None` start is `i64::MIN`
+    /// and `None` stop is `i64::MAX`. A slice step other than `None` or `1`
+    /// raises `TypeError`.
     fn __getitem__(&self, key: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         let py = key.py();
         if let Ok(t) = key.extract::<i64>() {
             let engine = Arc::clone(&self.engine);
+            let db = self.db.clone();
             let name = self.name.clone();
             let v = py
-                .detach(move || engine.lens(&name).at(t))
+                .detach(move || run_bound(&engine, db.as_deref(), &name, |l| l.at(t)))
                 .map_err(exec_err)?;
             return Ok(value_to_py(py, v.as_ref()));
         }
         if let Ok(slice) = key.cast::<PySlice>() {
-            let start: i64 = slice.getattr("start")?.extract()?;
-            let stop: i64 = slice.getattr("stop")?.extract()?;
+            let step: Option<i64> = slice.getattr("step")?.extract()?;
+            if let Some(s) = step
+                && s != 1
+            {
+                return Err(PyTypeError::new_err(format!(
+                    "Lens slice step must be None or 1, got {s}"
+                )));
+            }
+            let start: Option<i64> = slice.getattr("start")?.extract()?;
+            let end: Option<i64> = slice.getattr("stop")?.extract()?;
+            let start = start.unwrap_or(i64::MIN);
+            let end = end.unwrap_or(i64::MAX);
             let engine = Arc::clone(&self.engine);
+            let db = self.db.clone();
             let name = self.name.clone();
             let segs = py
-                .detach(move || engine.lens(&name).range(start, stop).collect())
+                .detach(move || {
+                    run_bound(&engine, db.as_deref(), &name, |l| {
+                        l.range(start, end).collect()
+                    })
+                })
                 .map_err(exec_err)?;
             return segments_to_py(py, segs);
         }
@@ -342,8 +403,9 @@ impl PyLens {
     ) -> PyResult<()> {
         let v = py_to_value(value)?;
         let engine = Arc::clone(&self.engine);
+        let db = self.db.clone();
         let name = self.name.clone();
-        py.detach(move || engine.lens(&name).append(start, end, v))
+        py.detach(move || run_bound(&engine, db.as_deref(), &name, |l| l.append(start, end, v)))
             .map_err(exec_err)
     }
 
@@ -354,8 +416,9 @@ impl PyLens {
             converted.push((s, e, py_to_value(&v)?));
         }
         let engine = Arc::clone(&self.engine);
+        let db = self.db.clone();
         let name = self.name.clone();
-        py.detach(move || engine.lens(&name).append_batch(converted))
+        py.detach(move || run_bound(&engine, db.as_deref(), &name, |l| l.append_batch(converted)))
             .map_err(exec_err)
     }
 
@@ -366,20 +429,25 @@ impl PyLens {
             converted.push((coords, py_to_value(&v)?));
         }
         let engine = Arc::clone(&self.engine);
+        let db = self.db.clone();
         let name = self.name.clone();
-        py.detach(move || engine.lens(&name).append_nd(converted))
+        py.detach(move || run_bound(&engine, db.as_deref(), &name, |l| l.append_nd(converted)))
             .map_err(exec_err)
     }
 
     /// Bulk-load a CSV file into this lens.
     fn copy_csv(&self, py: Python<'_>, path: PathBuf) -> PyResult<()> {
         let engine = Arc::clone(&self.engine);
+        let db = self.db.clone();
         let name = self.name.clone();
-        py.detach(move || engine.lens(&name).copy_csv(path))
+        py.detach(move || run_bound(&engine, db.as_deref(), &name, |l| l.copy_csv(path)))
             .map_err(exec_err)
     }
 
     /// Point lookup at valid time `t`.
+    ///
+    /// `as_of` and `layer_id` are mutually exclusive; passing both raises
+    /// `TypeError`.
     #[pyo3(signature = (t, *, as_of = None, layer_id = None))]
     fn at(
         &self,
@@ -388,16 +456,22 @@ impl PyLens {
         as_of: Option<i64>,
         layer_id: Option<u64>,
     ) -> PyResult<Py<PyAny>> {
+        if let (Some(a), Some(id)) = (as_of, layer_id) {
+            return Err(PyTypeError::new_err(format!(
+                "at() arguments as_of and layer_id are mutually exclusive, \
+                 but got as_of={a} with layer_id={id}"
+            )));
+        }
         let engine = Arc::clone(&self.engine);
+        let db = self.db.clone();
         let name = self.name.clone();
         let v = py
             .detach(move || {
-                let handle = engine.lens(&name);
-                match (as_of, layer_id) {
-                    (Some(a), _) => handle.at_as_of(t, a),
-                    (_, Some(id)) => handle.at_layer(t, id),
-                    _ => handle.at(t),
-                }
+                run_bound(&engine, db.as_deref(), &name, |l| match (as_of, layer_id) {
+                    (Some(a), _) => l.at_as_of(t, a),
+                    (_, Some(id)) => l.at_layer(t, id),
+                    _ => l.at(t),
+                })
             })
             .map_err(exec_err)?;
         Ok(value_to_py(py, v.as_ref()))
@@ -407,9 +481,10 @@ impl PyLens {
     #[pyo3(signature = (coords, *, as_of = None))]
     fn at_nd(&self, py: Python<'_>, coords: Vec<i64>, as_of: Option<i64>) -> PyResult<Py<PyAny>> {
         let engine = Arc::clone(&self.engine);
+        let db = self.db.clone();
         let name = self.name.clone();
         let v = py
-            .detach(move || engine.lens(&name).at_nd(&coords, as_of))
+            .detach(move || run_bound(&engine, db.as_deref(), &name, |l| l.at_nd(&coords, as_of)))
             .map_err(exec_err)?;
         Ok(value_to_py(py, v.as_ref()))
     }
@@ -427,20 +502,23 @@ impl PyLens {
     ) -> PyResult<Py<PyAny>> {
         let filter = r#where.map(to_expr).transpose()?;
         let engine = Arc::clone(&self.engine);
+        let db = self.db.clone();
         let name = self.name.clone();
         let segs = py
             .detach(move || {
-                let mut query = engine.lens(&name).range(start, end);
-                if let Some(f) = filter {
-                    query = query.filter(f);
-                }
-                if let Some(n) = limit {
-                    query = query.limit(n);
-                }
-                if let Some(n) = offset {
-                    query = query.offset(n);
-                }
-                query.collect()
+                run_bound(&engine, db.as_deref(), &name, |l| {
+                    let mut query = l.range(start, end);
+                    if let Some(f) = filter {
+                        query = query.filter(f);
+                    }
+                    if let Some(n) = limit {
+                        query = query.limit(n);
+                    }
+                    if let Some(n) = offset {
+                        query = query.offset(n);
+                    }
+                    query.collect()
+                })
             })
             .map_err(exec_err)?;
         segments_to_py(py, segs)
@@ -455,9 +533,14 @@ impl PyLens {
         fixed: Vec<i64>,
     ) -> PyResult<Py<PyAny>> {
         let engine = Arc::clone(&self.engine);
+        let db = self.db.clone();
         let name = self.name.clone();
         let segs = py
-            .detach(move || engine.lens(&name).range_nd(start, end, &fixed))
+            .detach(move || {
+                run_bound(&engine, db.as_deref(), &name, |l| {
+                    l.range_nd(start, end, &fixed)
+                })
+            })
             .map_err(exec_err)?;
         segments_to_py(py, segs)
     }
@@ -466,9 +549,10 @@ impl PyLens {
     fn reduce(&self, py: Python<'_>, start: i64, end: i64, func: &str) -> PyResult<Py<PyAny>> {
         let agg = parse_agg(func)?;
         let engine = Arc::clone(&self.engine);
+        let db = self.db.clone();
         let name = self.name.clone();
         let v = py
-            .detach(move || engine.lens(&name).reduce(start, end, agg))
+            .detach(move || run_bound(&engine, db.as_deref(), &name, |l| l.reduce(start, end, agg)))
             .map_err(exec_err)?;
         Ok(value_to_py(py, v.as_ref()))
     }
@@ -476,9 +560,10 @@ impl PyLens {
     /// Minimum over `[start, end)`.
     fn min(&self, py: Python<'_>, start: i64, end: i64) -> PyResult<Py<PyAny>> {
         let engine = Arc::clone(&self.engine);
+        let db = self.db.clone();
         let name = self.name.clone();
         let v = py
-            .detach(move || engine.lens(&name).min(start, end))
+            .detach(move || run_bound(&engine, db.as_deref(), &name, |l| l.min(start, end)))
             .map_err(exec_err)?;
         Ok(value_to_py(py, v.as_ref()))
     }
@@ -486,9 +571,10 @@ impl PyLens {
     /// Maximum over `[start, end)`.
     fn max(&self, py: Python<'_>, start: i64, end: i64) -> PyResult<Py<PyAny>> {
         let engine = Arc::clone(&self.engine);
+        let db = self.db.clone();
         let name = self.name.clone();
         let v = py
-            .detach(move || engine.lens(&name).max(start, end))
+            .detach(move || run_bound(&engine, db.as_deref(), &name, |l| l.max(start, end)))
             .map_err(exec_err)?;
         Ok(value_to_py(py, v.as_ref()))
     }
@@ -496,9 +582,10 @@ impl PyLens {
     /// Time-weighted mean over `[start, end)`.
     fn avg(&self, py: Python<'_>, start: i64, end: i64) -> PyResult<Py<PyAny>> {
         let engine = Arc::clone(&self.engine);
+        let db = self.db.clone();
         let name = self.name.clone();
         let v = py
-            .detach(move || engine.lens(&name).avg(start, end))
+            .detach(move || run_bound(&engine, db.as_deref(), &name, |l| l.avg(start, end)))
             .map_err(exec_err)?;
         Ok(value_to_py(py, v.as_ref()))
     }
@@ -506,9 +593,10 @@ impl PyLens {
     /// Sum over `[start, end)`.
     fn sum(&self, py: Python<'_>, start: i64, end: i64) -> PyResult<Py<PyAny>> {
         let engine = Arc::clone(&self.engine);
+        let db = self.db.clone();
         let name = self.name.clone();
         let v = py
-            .detach(move || engine.lens(&name).sum(start, end))
+            .detach(move || run_bound(&engine, db.as_deref(), &name, |l| l.sum(start, end)))
             .map_err(exec_err)?;
         Ok(value_to_py(py, v.as_ref()))
     }
@@ -516,9 +604,10 @@ impl PyLens {
     /// Number of segments over `[start, end)`.
     fn count(&self, py: Python<'_>, start: i64, end: i64) -> PyResult<Py<PyAny>> {
         let engine = Arc::clone(&self.engine);
+        let db = self.db.clone();
         let name = self.name.clone();
         let v = py
-            .detach(move || engine.lens(&name).count(start, end))
+            .detach(move || run_bound(&engine, db.as_deref(), &name, |l| l.count(start, end)))
             .map_err(exec_err)?;
         Ok(value_to_py(py, v.as_ref()))
     }
@@ -562,40 +651,45 @@ impl PyLens {
     #[pyo3(signature = (range = None))]
     fn history(&self, py: Python<'_>, range: Option<(i64, i64)>) -> PyResult<Py<PyAny>> {
         let engine = Arc::clone(&self.engine);
+        let db = self.db.clone();
         let name = self.name.clone();
         let layers = py
-            .detach(move || engine.lens(&name).history(range))
+            .detach(move || run_bound(&engine, db.as_deref(), &name, |l| l.history(range)))
             .map_err(exec_err)?;
         layers_to_py(py, layers)
     }
 
     /// Set the time-to-live of this lens.
     fn set_ttl(&self, secs: i64) -> PyResult<()> {
-        self.handle().set_ttl(secs).map_err(exec_err)?;
-        Ok(())
+        self.bound_admin(|l| l.set_ttl(secs).map(|_| ()))
+            .map_err(exec_err)
     }
 
     /// Remove the time-to-live of this lens.
     fn unset_ttl(&self) -> PyResult<()> {
-        self.handle().unset_ttl().map_err(exec_err)?;
-        Ok(())
+        self.bound_admin(|l| l.unset_ttl().map(|_| ()))
+            .map_err(exec_err)
     }
 
     /// Set the compaction threshold override of this lens.
     fn set_compact(&self, threshold: usize) -> PyResult<()> {
-        self.handle().set_compact(threshold).map_err(exec_err)?;
-        Ok(())
+        self.bound_admin(|l| l.set_compact(threshold).map(|_| ()))
+            .map_err(exec_err)
     }
 
     /// Remove the compaction threshold override of this lens.
     fn unset_compact(&self) -> PyResult<()> {
-        self.handle().unset_compact().map_err(exec_err)?;
-        Ok(())
+        self.bound_admin(|l| l.unset_compact().map(|_| ()))
+            .map_err(exec_err)
     }
 
     /// Drop this lens.
+    #[expect(
+        clippy::redundant_closure_for_method_calls,
+        reason = "the fn item libtau::Lens::drop fails higher-ranked lifetime check here"
+    )]
     fn drop(&self) -> PyResult<()> {
-        self.handle().drop().map_err(exec_err)
+        self.bound_admin(|l| l.drop()).map_err(exec_err)
     }
 }
 
@@ -603,6 +697,14 @@ impl PyLens {
     /// A borrowed handle to this lens on its engine.
     fn handle(&self) -> libtau::Lens<'_> {
         self.engine.lens(&self.name)
+    }
+
+    /// Run a synchronous admin operation against the bound database.
+    fn bound_admin<T>(
+        &self,
+        op: impl FnOnce(libtau::Lens<'_>) -> Result<T, ExecError>,
+    ) -> Result<T, ExecError> {
+        run_bound(&self.engine, self.db.as_deref(), &self.name, op)
     }
 }
 
@@ -744,10 +846,7 @@ impl PyTau {
 
     /// `engine[name]` is `engine.lens(name)`.
     fn __getitem__(&self, name: &str) -> PyLens {
-        PyLens {
-            engine: self.inner.clone(),
-            name: name.to_string(),
-        }
+        self.make_lens(name)
     }
 
     /// Create a named database.
@@ -765,12 +864,9 @@ impl PyTau {
         self.inner.use_database(name).map_err(exec_err)
     }
 
-    /// A handle to a named lens.
+    /// A handle to a named lens, bound to the active database.
     fn lens(&self, name: &str) -> PyLens {
-        PyLens {
-            engine: self.inner.clone(),
-            name: name.to_string(),
-        }
+        self.make_lens(name)
     }
 
     /// Create a 1-D base lens.
@@ -889,6 +985,17 @@ impl PyTau {
     /// Flush and sync the WAL files.
     fn flush_wal(&self) -> PyResult<()> {
         self.inner.flush_wal().map_err(io_err)
+    }
+}
+
+impl PyTau {
+    /// Build a lens handle bound to the currently active database.
+    fn make_lens(&self, name: &str) -> PyLens {
+        PyLens {
+            engine: self.inner.clone(),
+            name: name.to_string(),
+            db: self.inner.active(),
+        }
     }
 }
 

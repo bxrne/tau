@@ -212,7 +212,21 @@ where
     ///
     /// Called by the executor when `DROP LENS` is processed so that a
     /// subsequent `CREATE LENS` with the same name starts from a clean state.
+    ///
+    /// Takes `write_lock` for the whole operation, matching the
+    /// lock order of `append`/`append_schema`/`checkpoint_locked`
+    /// (write lock, then the store lock). Without it, a concurrent
+    /// checkpoint could rotate the WAL to a file that keeps the stale
+    /// `CREATE` schema line while the store has already dropped the lens
+    /// data, or vice versa. Locking makes "remove store data" and
+    /// "snapshot store + rotate WAL" mutually exclusive.
     pub fn drop_lens(&self, lens: &str) {
+        // Same ordering as append/append_schema: write_lock, then the store
+        // lock, so a concurrent checkpoint cannot interleave.
+        let _write_guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Ok(mut store) = self.store.write() {
             store.drop_lens(lens);
         }

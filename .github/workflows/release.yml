@@ -33,6 +33,8 @@ jobs:
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
 
+  # One wheel per OS and architecture. The pyo3 abi3-py39 feature makes
+  # every wheel a stable-ABI cp39 wheel that installs on all CPython >= 3.9.
   build-wheels:
     if: github.ref_type == 'tag' && startsWith(github.ref_name, 'pytau-v')
     strategy:
@@ -61,8 +63,24 @@ jobs:
           name: wheels-${{ matrix.target }}
           path: crates/pytau/dist
 
+  build-sdist:
+    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'pytau-v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.94.1
+      - uses: PyO3/maturin-action@v1
+        with:
+          working-directory: crates/pytau
+          command: sdist
+          args: --out dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-sdist
+          path: crates/pytau/dist
+
   publish-wheels:
-    needs: build-wheels
+    needs: [build-wheels, build-sdist]
     if: github.ref_type == 'tag' && startsWith(github.ref_name, 'pytau-v')
     runs-on: ubuntu-latest
     steps:
@@ -76,7 +94,7 @@ jobs:
           packages-dir: dist/
 
   attach-wheels:
-    needs: build-wheels
+    needs: [build-wheels, build-sdist]
     if: github.ref_type == 'tag' && startsWith(github.ref_name, 'pytau-v')
     runs-on: ubuntu-latest
     steps:
