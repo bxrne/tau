@@ -5,12 +5,9 @@
 /coverage.xml
 .env
 **/.env
-crates/fuzztau/artifacts
-crates/fuzztau/corpus
 crates/pytau/examples/durable-data
 
 /target
-/crates/fuzztau/target
 /demo
 /sample_data
 .wrangler/cache/pages.json
