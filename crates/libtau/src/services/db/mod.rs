@@ -24,7 +24,7 @@ use crate::value::Value;
 pub use database::Database;
 
 /// Metadata about a single layer returned by `history`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LayerInfo {
     /// Monotonic layer identifier assigned at write time.
     pub id: LayerId,
@@ -39,7 +39,7 @@ pub struct LayerInfo {
 }
 
 /// All errors database operations can produce.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExecError {
     /// No active database selected.
     NoActiveDatabase,
@@ -76,12 +76,12 @@ pub enum ExecError {
 impl fmt::Display for ExecError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ExecError::NoActiveDatabase => write!(f, "no active database"),
-            ExecError::UnknownDatabase(name) => write!(f, "unknown database: {name}"),
-            ExecError::DuplicateDatabase(name) => write!(f, "duplicate database: {name}"),
-            ExecError::UnknownLens(name) => write!(f, "unknown lens: {name}"),
-            ExecError::DuplicateLens(name) => write!(f, "duplicate lens: {name}"),
-            ExecError::TypeMismatch {
+            Self::NoActiveDatabase => write!(f, "no active database"),
+            Self::UnknownDatabase(name) => write!(f, "unknown database: {name}"),
+            Self::DuplicateDatabase(name) => write!(f, "duplicate database: {name}"),
+            Self::UnknownLens(name) => write!(f, "unknown lens: {name}"),
+            Self::DuplicateLens(name) => write!(f, "duplicate lens: {name}"),
+            Self::TypeMismatch {
                 lens,
                 expected,
                 got,
@@ -89,13 +89,13 @@ impl fmt::Display for ExecError {
                 f,
                 "type mismatch on lens {lens}: expected {expected}, got {got}"
             ),
-            ExecError::InvalidExpr(msg) => write!(f, "invalid expression: {msg}"),
-            ExecError::InvalidRange => write!(f, "invalid range"),
-            ExecError::Io(msg) => write!(f, "io error: {msg}"),
-            ExecError::CycleDetected(msg) => write!(f, "cycle detected: {msg}"),
-            ExecError::TransactionAlreadyActive => write!(f, "transaction already active"),
-            ExecError::NoActiveTransaction => write!(f, "no active transaction"),
-            ExecError::MaterialisedLens(name) => write!(f, "materialised lens: {name}"),
+            Self::InvalidExpr(msg) => write!(f, "invalid expression: {msg}"),
+            Self::InvalidRange => write!(f, "invalid range"),
+            Self::Io(msg) => write!(f, "io error: {msg}"),
+            Self::CycleDetected(msg) => write!(f, "cycle detected: {msg}"),
+            Self::TransactionAlreadyActive => write!(f, "transaction already active"),
+            Self::NoActiveTransaction => write!(f, "no active transaction"),
+            Self::MaterialisedLens(name) => write!(f, "materialised lens: {name}"),
         }
     }
 }
@@ -104,7 +104,7 @@ impl std::error::Error for ExecError {}
 
 impl From<io::Error> for ExecError {
     fn from(e: io::Error) -> Self {
-        ExecError::Io(e.to_string())
+        Self::Io(e.to_string())
     }
 }
 
@@ -146,7 +146,7 @@ pub(crate) struct DbState {
 
 impl DbState {
     fn from_db(db: Database<Value>, clock: Arc<Clock>) -> Self {
-        let next_layer_id = db.max_layer_id() + 1;
+        let next_layer_id = db.max_layer_id().saturating_add(1);
         Self {
             db,
             base_types: HashMap::default(),
@@ -263,13 +263,12 @@ pub(crate) fn ensure_single_axis(
     name: &str,
     op_kind: &str,
 ) -> Result<(), ExecError> {
-    match state.axes.get(name) {
-        Some(axes) => Err(ExecError::InvalidExpr(format!(
+    state.axes.get(name).map_or(Ok(()), |axes| {
+        Err(ExecError::InvalidExpr(format!(
             "{op_kind}: lens '{name}' has {} axes; supply one coordinate per axis",
             axes.len()
-        ))),
-        None => Ok(()),
-    }
+        )))
+    })
 }
 
 pub(crate) fn arity_error(name: &str, declared: usize, supplied: usize) -> ExecError {
@@ -363,11 +362,14 @@ impl DbService {
         db_state.db.set_wal_fault_injector(self.faults.clone());
         let db_arc = Arc::new(RwLock::new(db_state));
         {
-            let mut reg = self.registry.write().expect("registry lock poisoned");
+            let mut reg = self
+                .registry
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             reg.databases.insert("default".to_string(), db_arc.clone());
             reg.active = Some("default".to_string());
         }
-        self.replay_schema_ops(&db_arc, &schema_ops);
+        Self::replay_schema_ops(&db_arc, &schema_ops);
         Ok(())
     }
 
@@ -378,7 +380,7 @@ impl DbService {
     pub(crate) fn active(&self) -> Option<String> {
         self.registry
             .read()
-            .expect("registry lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .active
             .clone()
     }
@@ -386,46 +388,61 @@ impl DbService {
     pub(crate) fn is_in_transaction(&self) -> bool {
         self.pending
             .lock()
-            .expect("pending lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .is_some()
     }
 
     pub(crate) fn set_wal_fsync_each(&self, on: bool) {
-        let reg = self.registry.read().expect("registry lock poisoned");
+        let reg = self
+            .registry
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for arc in reg.databases.values() {
             arc.write()
-                .expect("db lock poisoned")
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .db
                 .set_wal_fsync_each(on);
         }
     }
 
     pub(crate) fn set_wal_max_bytes(&self, bytes: u64) {
-        let reg = self.registry.read().expect("registry lock poisoned");
+        let reg = self
+            .registry
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for arc in reg.databases.values() {
             arc.write()
-                .expect("db lock poisoned")
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .db
                 .set_wal_max_bytes(bytes);
         }
     }
 
     pub(crate) fn flush_wal(&self) -> io::Result<()> {
-        let reg = self.registry.read().expect("registry lock poisoned");
+        let reg = self
+            .registry
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for arc in reg.databases.values() {
-            arc.read().expect("db lock poisoned").db.wal_flush()?;
+            arc.read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .db
+                .wal_flush()?;
         }
         Ok(())
     }
 
     pub(crate) fn apply_lens_op(&self, op: LensOp) -> Result<(), ExecError> {
         {
-            let mut pending = self.pending.lock().expect("pending lock poisoned");
+            let mut pending = self
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(buffer) = pending.as_mut() {
                 let active = self
                     .registry
                     .read()
-                    .expect("registry lock poisoned")
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .active
                     .clone();
                 buffer.push((active, op));
@@ -435,42 +452,44 @@ impl DbService {
         let db_arc = self
             .registry
             .read()
-            .expect("registry lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .active_db_arc()?;
-        self.exec_lens(&db_arc, op, false)
+        Self::exec_lens(&db_arc, op, false)
     }
 
     fn exec_lens(
-        &self,
         db_arc: &Arc<RwLock<DbState>>,
         op: LensOp,
         in_replay: bool,
     ) -> Result<(), ExecError> {
         match op {
             LensOp::CreateLens { name, ty, axes } => {
-                self.create_lens(db_arc, &name, ty, &axes, in_replay)
+                Self::create_lens(db_arc, &name, ty, &axes, in_replay)
             }
-            LensOp::Append { name, taus } => self.write_layer(db_arc, &name, taus),
-            LensOp::AppendNd { name, taus } => self.append_nd_lens(db_arc, &name, &taus),
-            LensOp::CopyCsv { name, path } => self.copy_lens(db_arc, &name, &path),
+            LensOp::Append { name, taus } => Self::write_layer(db_arc, &name, taus),
+            LensOp::AppendNd { name, taus } => Self::append_nd_lens(db_arc, &name, &taus),
+            LensOp::CopyCsv { name, path } => Self::copy_lens(db_arc, &name, &path),
             LensOp::Derive { name, expr, range } => {
-                self.derive_lens(db_arc, &name, expr, range, in_replay)
+                Self::derive_lens(db_arc, &name, expr, range, in_replay)
             }
             LensOp::Xderive { name, expr, range } => {
-                self.xderive_lens(db_arc, &name, expr, range, in_replay)
+                Self::xderive_lens(db_arc, &name, expr, range, in_replay)
             }
-            LensOp::DropLens { name } => self.drop_lens(db_arc, &name, in_replay),
-            LensOp::SetTtl { name, secs } => self.update_ttl(db_arc, &name, Some(secs), in_replay),
-            LensOp::UnsetTtl { name } => self.update_ttl(db_arc, &name, None, in_replay),
+            LensOp::DropLens { name } => Self::drop_lens(db_arc, &name, in_replay),
+            LensOp::SetTtl { name, secs } => Self::update_ttl(db_arc, &name, Some(secs), in_replay),
+            LensOp::UnsetTtl { name } => Self::update_ttl(db_arc, &name, None, in_replay),
             LensOp::SetCompact { name, threshold } => {
-                self.update_compact(db_arc, &name, Some(threshold), in_replay)
+                Self::update_compact(db_arc, &name, Some(threshold), in_replay)
             }
-            LensOp::UnsetCompact { name } => self.update_compact(db_arc, &name, None, in_replay),
+            LensOp::UnsetCompact { name } => Self::update_compact(db_arc, &name, None, in_replay),
         }
     }
 
     pub(crate) fn start_transaction(&self) -> Result<(), ExecError> {
-        let mut pending = self.pending.lock().expect("pending lock poisoned");
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if pending.is_some() {
             return Err(ExecError::TransactionAlreadyActive);
         }
@@ -482,19 +501,22 @@ impl DbService {
         let entries = self
             .pending
             .lock()
-            .expect("pending lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
             .ok_or(ExecError::NoActiveTransaction)?;
         for (db_name, op) in entries {
             let db_arc = {
-                let reg = self.registry.read().expect("registry lock poisoned");
+                let reg = self
+                    .registry
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let name = db_name.as_deref().ok_or(ExecError::NoActiveDatabase)?;
                 reg.databases
                     .get(name)
                     .cloned()
                     .ok_or_else(|| ExecError::UnknownDatabase(name.into()))?
             };
-            self.exec_lens(&db_arc, op, false)?;
+            Self::exec_lens(&db_arc, op, false)?;
         }
         Ok(())
     }
@@ -502,7 +524,7 @@ impl DbService {
     pub(crate) fn rollback(&self) -> Result<(), ExecError> {
         self.pending
             .lock()
-            .expect("pending lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
             .ok_or(ExecError::NoActiveTransaction)?;
         Ok(())
@@ -510,7 +532,10 @@ impl DbService {
 
     pub(crate) fn create_database(&self, name: &str) -> Result<(), ExecError> {
         let (db_state, schema_ops) = {
-            let reg = self.registry.read().expect("registry lock poisoned");
+            let reg = self
+                .registry
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if reg.databases.contains_key(name) {
                 return Err(ExecError::DuplicateDatabase(name.into()));
             }
@@ -539,7 +564,10 @@ impl DbService {
         db_state.db.set_wal_fault_injector(self.faults.clone());
         let db_arc = Arc::new(RwLock::new(db_state));
         {
-            let mut reg = self.registry.write().expect("registry lock poisoned");
+            let mut reg = self
+                .registry
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if reg.databases.contains_key(name) {
                 return Err(ExecError::DuplicateDatabase(name.into()));
             }
@@ -548,20 +576,18 @@ impl DbService {
                 reg.active = Some(name.into());
             }
         }
-        self.replay_schema_ops(&db_arc, &schema_ops);
+        Self::replay_schema_ops(&db_arc, &schema_ops);
         Ok(())
     }
 
-    fn replay_schema_ops(&self, db_arc: &Arc<RwLock<DbState>>, encoded_ops: &[String]) {
+    fn replay_schema_ops(db_arc: &Arc<RwLock<DbState>>, encoded_ops: &[String]) {
         for raw in encoded_ops {
             let Some(op) = SchemaOp::decode(raw) else {
                 continue;
             };
             let lens_op = match op {
                 SchemaOp::CreateLens { name, ty, axes } => LensOp::CreateLens { name, ty, axes },
-                SchemaOp::DeriveLens { name, expr, range } => {
-                    LensOp::Derive { name, expr, range }
-                }
+                SchemaOp::DeriveLens { name, expr, range } => LensOp::Derive { name, expr, range },
                 SchemaOp::XderiveLens { name, expr, range } => {
                     LensOp::Xderive { name, expr, range }
                 }
@@ -571,12 +597,15 @@ impl DbService {
                 SchemaOp::SetCompact { name, threshold } => LensOp::SetCompact { name, threshold },
                 SchemaOp::UnsetCompact { name } => LensOp::UnsetCompact { name },
             };
-            let _ = self.exec_lens(db_arc, lens_op, true);
+            drop(Self::exec_lens(db_arc, lens_op, true));
         }
     }
 
     pub(crate) fn drop_database(&self, name: &str) -> Result<(), ExecError> {
-        let mut reg = self.registry.write().expect("registry lock poisoned");
+        let mut reg = self
+            .registry
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if reg.databases.remove(name).is_none() {
             return Err(ExecError::UnknownDatabase(name.into()));
         }
@@ -587,7 +616,10 @@ impl DbService {
     }
 
     pub(crate) fn use_database(&self, name: &str) -> Result<(), ExecError> {
-        let mut reg = self.registry.write().expect("registry lock poisoned");
+        let mut reg = self
+            .registry
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !reg.databases.contains_key(name) {
             return Err(ExecError::UnknownDatabase(name.into()));
         }
@@ -596,14 +628,15 @@ impl DbService {
     }
 
     fn create_lens(
-        &self,
         db_arc: &Arc<RwLock<DbState>>,
         name: &str,
         ty: Type,
         axes: &[String],
         in_replay: bool,
     ) -> Result<(), ExecError> {
-        let mut state = db_arc.write().expect("db lock poisoned");
+        let mut state = db_arc
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.base_types.contains_key(name) || state.derived.contains_key(name) {
             return Err(ExecError::DuplicateLens(name.into()));
         }
@@ -629,7 +662,6 @@ impl DbService {
     }
 
     fn write_layer(
-        &self,
         db_arc: &Arc<RwLock<DbState>>,
         name: &str,
         taus: Vec<(Timestamp, Timestamp, Value)>,
@@ -637,7 +669,9 @@ impl DbService {
         if taus.is_empty() {
             return Ok(());
         }
-        let mut state = db_arc.write().expect("db lock poisoned");
+        let mut state = db_arc
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.xderived.contains_key(name) {
             return Err(ExecError::MaterialisedLens(name.into()));
         }
@@ -664,12 +698,15 @@ impl DbService {
             }
             tau_vec.push(Tau::new(start, end, value));
         }
-        tau_vec.sort_by_key(|t| t.start());
-        if tau_vec.windows(2).any(|w| w[0].end() > w[1].start()) {
+        tau_vec.sort_by_key(super::super::model::Tau::start);
+        if tau_vec.windows(2).any(|w| match w {
+            [a, b] => a.end() > b.start(),
+            _ => false,
+        }) {
             return Err(ExecError::InvalidRange);
         }
         let id = state.next_layer_id;
-        state.next_layer_id += 1;
+        state.next_layer_id = state.next_layer_id.saturating_add(1);
         let layer = Layer::new_sorted_unchecked(id, tau_vec, state.clock.now_ms());
         state.db.append(name, layer)?;
         if !state.xderived.is_empty() {
@@ -680,7 +717,6 @@ impl DbService {
     }
 
     fn append_nd_lens(
-        &self,
         db_arc: &Arc<RwLock<DbState>>,
         name: &str,
         taus: &[(Vec<(Timestamp, Timestamp)>, Value)],
@@ -689,7 +725,9 @@ impl DbService {
             return Ok(());
         }
         let arity = {
-            let state = db_arc.read().expect("db lock poisoned");
+            let state = db_arc
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             state.axes.get(name).map_or(1, Vec::len)
         };
         if arity == 1 {
@@ -700,9 +738,11 @@ impl DbService {
                     _ => Err(arity_error(name, 1, coords.len())),
                 })
                 .collect();
-            return self.write_layer(db_arc, name, flat?);
+            return Self::write_layer(db_arc, name, flat?);
         }
-        let mut state = db_arc.write().expect("db lock poisoned");
+        let mut state = db_arc
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.xderived.contains_key(name) {
             return Err(ExecError::MaterialisedLens(name.into()));
         }
@@ -727,19 +767,14 @@ impl DbService {
             tau_vec.push(Tau::try_new_nd(coords, val.clone()).ok_or(ExecError::InvalidRange)?);
         }
         let id = state.next_layer_id;
-        state.next_layer_id += 1;
+        state.next_layer_id = state.next_layer_id.saturating_add(1);
         let layer = Layer::try_new_nd_at(id, tau_vec, state.clock.now_ms())
             .ok_or(ExecError::InvalidRange)?;
         state.db.append(name, layer)?;
         Ok(())
     }
 
-    fn copy_lens(
-        &self,
-        db_arc: &Arc<RwLock<DbState>>,
-        name: &str,
-        path: &str,
-    ) -> Result<(), ExecError> {
+    fn copy_lens(db_arc: &Arc<RwLock<DbState>>, name: &str, path: &str) -> Result<(), ExecError> {
         let content = fs::read_to_string(path)?;
         let mut taus: Vec<(Timestamp, Timestamp, Value)> = Vec::new();
         for (lineno, line) in content.lines().enumerate() {
@@ -747,7 +782,8 @@ impl DbService {
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            let bad = |what: &str| ExecError::Io(format!("line {}: {what}", lineno + 1));
+            let bad =
+                |what: &str| ExecError::Io(format!("line {}: {what}", lineno.saturating_add(1)));
             let mut parts = line.splitn(3, ',').map(str::trim);
             let (Some(s), Some(e), Some(v)) = (parts.next(), parts.next(), parts.next()) else {
                 return Err(bad("expected start,end,value"));
@@ -756,22 +792,23 @@ impl DbService {
                 .parse()
                 .map_err(|_| bad(&format!("invalid start {s:?}")))?;
             let end: Timestamp = e.parse().map_err(|_| bad(&format!("invalid end {e:?}")))?;
-            let value = parse_csv_value(v)
-                .ok_or_else(|| bad(&format!("cannot parse value {v:?}")))?;
+            let value =
+                parse_csv_value(v).ok_or_else(|| bad(&format!("cannot parse value {v:?}")))?;
             taus.push((start, end, value));
         }
-        self.write_layer(db_arc, name, taus)
+        Self::write_layer(db_arc, name, taus)
     }
 
     fn derive_lens(
-        &self,
         db_arc: &Arc<RwLock<DbState>>,
         name: &str,
         expr: Expr,
         range: Option<(Timestamp, Timestamp)>,
         in_replay: bool,
     ) -> Result<(), ExecError> {
-        let mut state = db_arc.write().expect("db lock poisoned");
+        let mut state = db_arc
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.base_types.contains_key(name) || state.derived.contains_key(name) {
             return Err(ExecError::DuplicateLens(name.into()));
         }
@@ -798,14 +835,15 @@ impl DbService {
     }
 
     fn xderive_lens(
-        &self,
         db_arc: &Arc<RwLock<DbState>>,
         name: &str,
         expr: Expr,
         range: Option<(Timestamp, Timestamp)>,
         in_replay: bool,
     ) -> Result<(), ExecError> {
-        let mut state = db_arc.write().expect("db lock poisoned");
+        let mut state = db_arc
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
 
         if in_replay {
             let deps = collect_deps(&state, &expr);
@@ -855,27 +893,25 @@ impl DbService {
     }
 
     fn update_ttl(
-        &self,
         db_arc: &Arc<RwLock<DbState>>,
         name: &str,
         secs: Option<i64>,
         in_replay: bool,
     ) -> Result<(), ExecError> {
-        let mut state = db_arc.write().expect("db lock poisoned");
+        let mut state = db_arc
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         ensure_lens_exists(&state, name)?;
         ensure_single_axis(&state, name, "ttl")?;
-        let op = match secs {
-            Some(s) => {
-                state.ttl_secs.insert(name.into(), s);
-                SchemaOp::SetTtl {
-                    name: name.into(),
-                    secs: s,
-                }
+        let op = if let Some(s) = secs {
+            state.ttl_secs.insert(name.into(), s);
+            SchemaOp::SetTtl {
+                name: name.into(),
+                secs: s,
             }
-            None => {
-                state.ttl_secs.remove(name);
-                SchemaOp::UnsetTtl { name: name.into() }
-            }
+        } else {
+            state.ttl_secs.remove(name);
+            SchemaOp::UnsetTtl { name: name.into() }
         };
         if !in_replay {
             state.db.append_schema(&op.encode())?;
@@ -884,28 +920,26 @@ impl DbService {
     }
 
     fn update_compact(
-        &self,
         db_arc: &Arc<RwLock<DbState>>,
         name: &str,
         threshold: Option<usize>,
         in_replay: bool,
     ) -> Result<(), ExecError> {
-        let mut state = db_arc.write().expect("db lock poisoned");
+        let mut state = db_arc
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         ensure_lens_exists(&state, name)?;
-        let op = match threshold {
-            Some(n) => {
-                state.db.set_lens_compact_threshold(name, Some(n))?;
-                state.compact_overrides.insert(name.into(), n);
-                SchemaOp::SetCompact {
-                    name: name.into(),
-                    threshold: n,
-                }
+        let op = if let Some(n) = threshold {
+            state.db.set_lens_compact_threshold(name, Some(n))?;
+            state.compact_overrides.insert(name.into(), n);
+            SchemaOp::SetCompact {
+                name: name.into(),
+                threshold: n,
             }
-            None => {
-                state.db.set_lens_compact_threshold(name, None)?;
-                state.compact_overrides.remove(name);
-                SchemaOp::UnsetCompact { name: name.into() }
-            }
+        } else {
+            state.db.set_lens_compact_threshold(name, None)?;
+            state.compact_overrides.remove(name);
+            SchemaOp::UnsetCompact { name: name.into() }
         };
         if !in_replay {
             state.db.append_schema(&op.encode())?;
@@ -914,19 +948,20 @@ impl DbService {
     }
 
     fn drop_lens(
-        &self,
         db_arc: &Arc<RwLock<DbState>>,
         name: &str,
         in_replay: bool,
     ) -> Result<(), ExecError> {
-        let mut state = db_arc.write().expect("db lock poisoned");
+        let mut state = db_arc
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let in_types = state.base_types.remove(name).is_some();
         let in_derived = state.derived.remove(name).is_some();
         state.derived_ranges.remove(name);
         state.axes.remove(name);
         state.compact_overrides.remove(name);
-        let in_xderived = state.xderived.remove(name).is_some();
-        if in_types || in_derived || in_xderived {
+        let was_materialised = state.xderived.remove(name).is_some();
+        if in_types || in_derived || was_materialised {
             if !in_replay {
                 state.db.drop_lens(name);
                 let op = SchemaOp::DropLens { name: name.into() };
@@ -940,13 +975,18 @@ impl DbService {
 
     pub(crate) fn backup_database(&self, name: &str, path: &Path) -> Result<(), ExecError> {
         let db_arc = {
-            let reg = self.registry.read().expect("registry lock poisoned");
+            let reg = self
+                .registry
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             reg.databases
                 .get(name)
                 .cloned()
                 .ok_or_else(|| ExecError::UnknownDatabase(name.into()))?
         };
-        let state = db_arc.read().expect("db lock poisoned");
+        let state = db_arc
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
 
         let mut schema_ops: Vec<String> = Vec::new();
         for (lens_name, &lens_type) in &state.base_types {
@@ -1018,7 +1058,10 @@ impl DbService {
 
     pub(crate) fn restore_database(&self, name: &str, path: &Path) -> Result<(), ExecError> {
         {
-            let reg = self.registry.read().expect("registry lock poisoned");
+            let reg = self
+                .registry
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if reg.databases.contains_key(name) {
                 return Err(ExecError::DuplicateDatabase(name.into()));
             }
@@ -1040,7 +1083,10 @@ impl DbService {
             self.clock.clone(),
         )));
         {
-            let mut reg = self.registry.write().expect("registry lock poisoned");
+            let mut reg = self
+                .registry
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if reg.databases.contains_key(name) {
                 return Err(ExecError::DuplicateDatabase(name.into()));
             }
@@ -1049,7 +1095,7 @@ impl DbService {
                 reg.active = Some(name.into());
             }
         }
-        self.replay_schema_ops(&db_arc, &schema_ops);
+        Self::replay_schema_ops(&db_arc, &schema_ops);
         Ok(())
     }
 }
@@ -1099,9 +1145,9 @@ fn append_materialised_layer(
         .into_iter()
         .map(|(s, e, v)| Tau::new(s, e, v))
         .collect();
-    tau_vec.sort_by_key(|t| t.start());
+    tau_vec.sort_by_key(super::super::model::Tau::start);
     let id = state.next_layer_id;
-    state.next_layer_id += 1;
+    state.next_layer_id = state.next_layer_id.saturating_add(1);
     let layer = Layer::new_sorted_unchecked(id, tau_vec, state.clock.now_ms());
     state.db.append(name, layer)?;
     Ok(())
@@ -1122,7 +1168,9 @@ fn rematerialise_dependents(
         if !visited.insert(m.clone()) {
             continue;
         }
-        let def = state.xderived.get(&m).expect("present above").clone();
+        let Some(def) = state.xderived.get(&m).cloned() else {
+            continue;
+        };
         let taus = materialise_expr(state, &def.expr, def.range)?;
         append_materialised_layer(state, &m, taus)?;
         rematerialise_dependents(state, &m, visited)?;

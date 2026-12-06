@@ -22,6 +22,10 @@ where
     /// Returns an error if the underlying storage write fails.  Callers must
     /// treat a returned error as meaning the layer was **not** persisted; they
     /// should not update any higher-level state after receiving one.
+    ///
+    /// # Errors
+    ///
+    /// Returns the I/O error of the underlying storage.
     fn append(&mut self, lens: &str, layer: Layer<V>) -> io::Result<bool>;
 
     /// Point lookup: newest layer wins, returns cloned value.
@@ -103,6 +107,10 @@ where
     /// Only backends that own their own on-disk file need this; for
     /// WAL-backed setups schema persistence lives in the WAL and this is never
     /// called.  The default is a no-op (in-memory stores keep no schema).
+    ///
+    /// # Errors
+    ///
+    /// Returns the I/O error of the backend that persists the schema.
     fn append_schema(&mut self, _stmt: &str) -> io::Result<()> {
         Ok(())
     }
@@ -118,13 +126,17 @@ where
     /// any WAL entries written before this call are now redundant and can be
     /// dropped on checkpoint.  Backends with no separate file (in-memory,
     /// WAL-only) return `Ok(false)` and leave the WAL as the source of truth.
+    ///
+    /// # Errors
+    ///
+    /// Returns the I/O error of the backend's durable file.
     fn checkpoint_flush(&self) -> io::Result<bool> {
         Ok(false)
     }
 
     /// Override the compaction threshold for a single lens.  `Some(n)` sets
     /// the per-lens override (0 disables compaction); `None` reverts to the
-    /// server-wide default.
+    /// engine-wide default.
     fn set_lens_compact_threshold(&mut self, _lens: &str, _threshold: Option<usize>) {}
 }
 
@@ -143,7 +155,7 @@ pub(crate) fn layers_get<V: Clone>(
         .filter(|l| as_of.is_none_or(|a| l.written_at <= a))
         .find_map(|l| {
             if coords.len() == 1 {
-                l.at(coords[0])
+                coords.first().and_then(|t| l.at(*t))
             } else {
                 l.at_nd(coords)
             }
@@ -164,7 +176,7 @@ pub(crate) fn scan_layers<V: Clone + PartialEq>(
     if start >= end {
         return Vec::new();
     }
-    let arity = fixed.len() + 1;
+    let arity = fixed.len().saturating_add(1);
     let filtered: Vec<Layer<V>> = layers
         .iter()
         .filter(|l| as_of.is_none_or(|a| l.written_at <= a))
@@ -177,10 +189,9 @@ pub(crate) fn scan_layers<V: Clone + PartialEq>(
                     .iter()
                     .filter(|t| {
                         t.coords.len() == arity
-                            && t.coords[1..]
-                                .iter()
-                                .zip(fixed)
-                                .all(|(b, &p)| b.lo <= p && p < b.hi)
+                            && t.coords.get(1..).is_some_and(|rest| {
+                                rest.iter().zip(fixed).all(|(b, &p)| b.lo <= p && p < b.hi)
+                            })
                     })
                     .cloned()
                     .collect();

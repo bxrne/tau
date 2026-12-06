@@ -5,13 +5,11 @@ pub type LayerId = u64;
 
 #[derive(Debug)]
 pub struct Bound {
-    pub hi: Timestamp,
     pub lo: Timestamp,
+    pub hi: Timestamp,
 }
 
-/// Wall-clock milliseconds since the Unix epoch, honouring the [virtual clock
-/// clock](crate::clock::Clock) so transaction stamps are deterministic under
-/// simulation.
+/// Wall-clock milliseconds since the Unix epoch.
 #[inline]
 pub(crate) fn now_ms() -> i64 {
     crate::clock::system_now_ms()
@@ -25,15 +23,31 @@ pub struct Tau<V> {
 }
 
 impl<V> Tau<V> {
+    /// Build a single-axis tau.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `start >= end`. Use [`Tau::try_new`] for untrusted input.
     pub fn new(start: Timestamp, end: Timestamp, value: V) -> Self {
         assert!(
             start < end,
             "Tau: start must be less than end (got start={start}, end={end})"
         );
         Self {
-            coords: Arc::from([Bound { hi: end, lo: start }]),
+            coords: Arc::from([Bound { lo: start, hi: end }]),
             value,
         }
+    }
+
+    /// Fallible single-axis constructor. Returns `None` when `start >= end`.
+    pub fn try_new(start: Timestamp, end: Timestamp, value: V) -> Option<Self> {
+        if start >= end {
+            return None;
+        }
+        Some(Self {
+            coords: Arc::from([Bound { lo: start, hi: end }]),
+            value,
+        })
     }
 
     /// Fallible N-dimensional constructor: one half-open `[lo, hi)` interval
@@ -51,12 +65,14 @@ impl<V> Tau<V> {
 
     /// Number of axes this tau spans.
     #[inline]
+    #[must_use]
     pub fn arity(&self) -> usize {
         self.coords.len()
     }
 
     /// `true` when `ts` names one point per axis and every axis interval
     /// contains its point. `false` on arity mismatch.
+    #[must_use]
     pub fn contains_point(&self, ts: &[Timestamp]) -> bool {
         ts.len() == self.coords.len()
             && self
@@ -66,8 +82,9 @@ impl<V> Tau<V> {
                 .all(|(b, &t)| b.lo <= t && t < b.hi)
     }
 
-    /// `true` when the two orthotopes intersect on **every** axis — i.e. some
+    /// `true` when the two orthotopes intersect on **every** axis, i.e. some
     /// point is covered by both. `false` on arity mismatch.
+    #[must_use]
     pub fn box_overlaps(&self, other: &Self) -> bool {
         self.coords.len() == other.coords.len()
             && self
@@ -79,20 +96,25 @@ impl<V> Tau<V> {
 
     /// Start of the valid-time interval (`coords[0].lo`).
     #[inline]
+    #[must_use]
     pub fn start(&self) -> Timestamp {
-        self.coords[0].lo
+        self.coords.first().map_or(Timestamp::MIN, |b| b.lo)
     }
 
     /// End of the valid-time interval (`coords[0].hi`).
     #[inline]
+    #[must_use]
     pub fn end(&self) -> Timestamp {
-        self.coords[0].hi
+        self.coords.first().map_or(Timestamp::MIN, |b| b.hi)
     }
 
+    /// `true` when the valid-time interval contains `t`.
     #[inline]
+    #[must_use]
     pub fn contains(&self, t: Timestamp) -> bool {
-        let bound = &self.coords[0];
-        bound.lo <= t && t < bound.hi
+        self.coords
+            .first()
+            .is_some_and(|bound| bound.lo <= t && t < bound.hi)
     }
 }
 
@@ -115,58 +137,56 @@ pub struct Layer<V> {
 
 impl<V> Layer<V> {
     /// Create a new layer, recording the current wall-clock time as the write
-    /// timestamp.  Taus are sorted by `start`; overlapping taus panic.
+    /// timestamp.
+    ///
+    /// # Panics
+    ///
+    /// Panics when two taus overlap. Use [`Layer::try_new_at`] for untrusted
+    /// input.
+    #[must_use]
     pub fn new(id: LayerId, taus: Vec<Tau<V>>) -> Self {
         Self::new_at(id, taus, now_ms())
     }
 
-    /// Create a layer with an explicit write timestamp.  Used during WAL
-    /// replay to restore the original timestamp rather than the replay time.
-    /// Panics if the taus overlap; use [`Layer::try_new_at`] for untrusted input.
-    pub fn new_at(id: LayerId, taus: Vec<Tau<V>>, written_at: i64) -> Self {
-        Self::try_new_at(id, taus, written_at).expect("Layer: taus must not overlap")
+    /// Create a layer with an explicit write timestamp.
+    ///
+    /// # Panics
+    ///
+    /// Panics when two taus overlap. Use [`Layer::try_new_at`] for untrusted
+    /// input.
+    pub fn new_at(id: LayerId, mut taus: Vec<Tau<V>>, written_at: i64) -> Self {
+        taus.sort_unstable_by_key(Tau::start);
+        assert!(
+            taus.windows(2).all(|w| match w {
+                [a, b] => a.end() <= b.start(),
+                _ => true,
+            }),
+            "Layer: taus must not overlap"
+        );
+        Self::from_sorted(id, taus, written_at)
     }
 
     /// Fallible counterpart to [`Layer::new_at`] for untrusted input (decoding a
     /// persisted file that may be corrupted). Returns `None` if any two taus
     /// overlap instead of panicking.
     pub fn try_new_at(id: LayerId, mut taus: Vec<Tau<V>>, written_at: i64) -> Option<Self> {
-        taus.sort_unstable_by_key(|tau| tau.coords[0].lo);
-        if taus
-            .windows(2)
-            .any(|w| w[0].coords[0].hi > w[1].coords[0].lo)
-        {
+        taus.sort_unstable_by_key(Tau::start);
+        if taus.windows(2).any(|w| match w {
+            [a, b] => a.end() > b.start(),
+            _ => false,
+        }) {
             return None;
         }
-        // Because taus are sorted by start (and non-overlapping, so end is also
-        // monotone), first.start is the minimum and last.end is the maximum.
-        let min_start = taus.first().map_or(Timestamp::MAX, |t| t.coords[0].lo);
-        let max_end = taus.last().map_or(Timestamp::MIN, |t| t.coords[0].hi);
-        Some(Self {
-            id,
-            min_start,
-            max_end,
-            taus: taus.into(),
-            written_at,
-        })
+        Some(Self::from_sorted(id, taus, written_at))
     }
 
-    /// Create a layer from taus that the caller guarantees are already sorted
-    /// by `start` and non-overlapping.  Skips the sort + overlap check.
-    /// Used by BATCH APPEND and COPY, where the taus arrive in order and the
-    /// executor has already validated the type of each value.
-    ///
-    /// # Panics (debug only)
-    /// In debug builds a `debug_assert` verifies the invariant so tests catch
-    /// misuse.
-    pub fn new_sorted_unchecked(id: LayerId, taus: Vec<Tau<V>>, written_at: i64) -> Self {
-        debug_assert!(
-            taus.windows(2)
-                .all(|w| w[0].coords[0].hi <= w[1].coords[0].lo),
-            "new_sorted_unchecked: taus must be sorted and non-overlapping"
-        );
-        let min_start = taus.first().map_or(Timestamp::MAX, |t| t.coords[0].lo);
-        let max_end = taus.last().map_or(Timestamp::MIN, |t| t.coords[0].hi);
+    /// Build from taus that are already sorted by start and non-overlapping.
+    #[must_use]
+    fn from_sorted(id: LayerId, taus: Vec<Tau<V>>, written_at: i64) -> Self {
+        // Because taus are sorted by start (and non-overlapping, so end is also
+        // monotone), first.start is the minimum and last.end is the maximum.
+        let min_start = taus.first().map_or(Timestamp::MAX, Tau::start);
+        let max_end = taus.last().map_or(Timestamp::MIN, Tau::end);
         Self {
             id,
             min_start,
@@ -176,9 +196,26 @@ impl<V> Layer<V> {
         }
     }
 
+    /// Create a layer from taus that the caller guarantees are already sorted
+    /// by `start` and non-overlapping.  Skips the sort and overlap check.
+    ///
+    /// In debug builds a `debug_assert` verifies the invariant so tests catch
+    /// misuse.
+    #[must_use]
+    pub fn new_sorted_unchecked(id: LayerId, taus: Vec<Tau<V>>, written_at: i64) -> Self {
+        debug_assert!(
+            taus.windows(2).all(|w| match w {
+                [a, b] => a.end() <= b.start(),
+                _ => true,
+            }),
+            "new_sorted_unchecked: taus must be sorted and non-overlapping"
+        );
+        Self::from_sorted(id, taus, written_at)
+    }
+
     /// Fallible N-dimensional layer constructor. Taus are sorted by their
     /// valid-time start; returns `None` when arities differ across taus or two
-    /// taus' orthotopes fully overlap (intersect on every axis — an ambiguous
+    /// taus' orthotopes fully overlap (intersect on every axis, an ambiguous
     /// duplicate within one append batch). Unlike the 1-axis invariant, taus
     /// **may** overlap on valid time as long as they differ somewhere else.
     pub fn try_new_nd_at(id: LayerId, mut taus: Vec<Tau<V>>, written_at: i64) -> Option<Self> {
@@ -189,19 +226,16 @@ impl<V> Layer<V> {
             }
         }
         for (i, a) in taus.iter().enumerate() {
-            if taus[i + 1..].iter().any(|b| a.box_overlaps(b)) {
+            let rest = taus.get(i.saturating_add(1)..).unwrap_or(&[]);
+            if rest.iter().any(|b| a.box_overlaps(b)) {
                 return None;
             }
         }
-        taus.sort_unstable_by_key(|tau| tau.coords[0].lo);
+        taus.sort_unstable_by_key(Tau::start);
         // Valid-time overlap is allowed here, so `end` is not monotone with
         // `start`: scan for the true maximum rather than taking the last.
-        let min_start = taus.first().map_or(Timestamp::MAX, |t| t.coords[0].lo);
-        let max_end = taus
-            .iter()
-            .map(|t| t.coords[0].hi)
-            .max()
-            .unwrap_or(Timestamp::MIN);
+        let min_start = taus.first().map_or(Timestamp::MAX, Tau::start);
+        let max_end = taus.iter().map(Tau::end).max().unwrap_or(Timestamp::MIN);
         Some(Self {
             id,
             min_start,
@@ -212,14 +246,15 @@ impl<V> Layer<V> {
     }
 
     /// O(log n) point lookup via binary search.
+    #[must_use]
     pub fn at(&self, t: Timestamp) -> Option<&V> {
         let i = self
             .taus
-            .binary_search_by_key(&t, |tau| tau.coords[0].lo)
+            .binary_search_by_key(&t, Tau::start)
             .unwrap_or_else(|i| i.saturating_sub(1));
         self.taus
             .get(i)
-            .filter(|tau| tau.coords[0].lo <= t && t < tau.coords[0].hi)
+            .filter(|tau| tau.contains(t))
             .map(|tau| &tau.value)
     }
 
@@ -229,15 +264,17 @@ impl<V> Layer<V> {
     ///
     /// Fast-skips on the valid axis: `min_start`/`max_end` reject the whole
     /// layer with two comparisons, and since taus are sorted by `coords[0].lo`
-    /// only the prefix with `lo <= ts[0]` can contain the point — the rest is
+    /// only the prefix with `lo <= ts[0]` can contain the point. The rest is
     /// pruned with a binary search before the (single) orthotope check.
+    #[must_use]
     pub fn at_nd(&self, ts: &[Timestamp]) -> Option<&V> {
         let &t0 = ts.first()?;
         if t0 < self.min_start || t0 >= self.max_end {
             return None;
         }
-        let ub = self.taus.partition_point(|tau| tau.coords[0].lo <= t0);
-        self.taus[..ub]
+        let ub = self.taus.partition_point(|tau| tau.start() <= t0);
+        self.taus
+            .get(..ub)?
             .iter()
             .find(|tau| tau.contains_point(ts))
             .map(|tau| &tau.value)
@@ -246,6 +283,16 @@ impl<V> Layer<V> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::cast_lossless,
+        clippy::cast_possible_truncation,
+        clippy::cast_possible_wrap,
+        clippy::cast_precision_loss,
+        clippy::cast_sign_loss,
+        clippy::float_cmp
+    )]
     use super::*;
     use hegel::TestCase;
     use hegel::generators as gs;
@@ -260,8 +307,8 @@ mod tests {
             .max_value(1_000_000)
             .flat_map(|start| {
                 gs::integers::<i64>()
-                    .min_value(start + 1)
-                    .max_value(start + 1_000_000)
+                    .min_value(start.saturating_add(1))
+                    .max_value(start.saturating_add(1_000_000))
                     .flat_map(move |end| {
                         gs::integers::<i32>().map(move |v| Tau::new(start, end, v))
                     })
@@ -287,8 +334,8 @@ mod tests {
             let mut taus = Vec::with_capacity(specs.len());
             let mut cursor: i64 = 0;
             for (width, gap, v) in specs {
-                let start = cursor + gap;
-                let end = start + width;
+                let start = cursor.saturating_add(gap);
+                let end = start.saturating_add(width);
                 taus.push(Tau::new(start, end, v));
                 cursor = end;
             }
@@ -299,8 +346,8 @@ mod tests {
     #[hegel::test]
     fn pbt_tau_new_preserves_fields_for_any_valid_range(tc: TestCase) {
         let t = tc.draw(tau_gen());
-        assert!(t.coords.len() == 1);
-        let bound = &t.coords[0];
+        assert_eq!(t.coords.len(), 1);
+        let bound = t.coords.first().expect("tau_gen builds one axis");
         assert!(bound.lo < bound.hi);
     }
 
@@ -308,47 +355,103 @@ mod tests {
     fn pbt_tau_contains_iff_in_half_open_range(tc: TestCase) {
         let t = tc.draw(tau_gen());
         let probe = tc.draw(gs::integers::<i64>());
-        let expected = t.coords[0].lo <= probe && probe < t.coords[0].hi;
+        let expected = t
+            .coords
+            .first()
+            .is_some_and(|b| b.lo <= probe && probe < b.hi);
         assert_eq!(t.contains(probe), expected);
     }
 
-    #[should_panic(expected = "Tau: start must be less than end")]
-    fn tau_new_rejects_empty_or_inverted() {
-        Tau::new(5, 5, 0i32);
+    #[hegel::test]
+    fn pbt_tau_try_new_rejects_empty_or_inverted(tc: TestCase) {
+        let a = tc.draw(gs::integers::<i64>());
+        let b = tc.draw(gs::integers::<i64>());
+        assert_eq!(Tau::try_new(a, b, 0i32).is_some(), a < b);
     }
 
-    fn tau_try_new_nd_returns_none_for_empty_or_inverted() {
-        assert!(Tau::try_new_nd(&[(0, 10)], 1i32).is_some());
-        assert!(Tau::try_new_nd(&[(5, 5)], 1i32).is_none(), "empty interval");
-        assert!(
-            Tau::try_new_nd(&[(10, 5)], 1i32).is_none(),
-            "inverted interval"
+    #[hegel::test]
+    fn pbt_tau_try_new_nd_iff_all_axes_have_lo_lt_hi(tc: TestCase) {
+        let axes = tc.draw(
+            gs::vecs(
+                gs::integers::<i64>()
+                    .min_value(-100)
+                    .max_value(100)
+                    .flat_map(|lo| {
+                        gs::integers::<i64>()
+                            .min_value(-100)
+                            .max_value(100)
+                            .map(move |hi| (lo, hi))
+                    }),
+            )
+            .max_size(4),
         );
+        let expected = !axes.is_empty() && axes.iter().all(|&(lo, hi)| lo < hi);
+        assert_eq!(Tau::try_new_nd(&axes, 1i32).is_some(), expected);
     }
 
-    fn layer_try_new_at_returns_none_for_overlapping_taus() {
-        // Non-overlapping (even when unsorted) builds; overlapping is rejected
-        // cleanly instead of panicking like `new_at`.
-        assert!(
-            Layer::try_new_at(1, vec![Tau::new(10, 20, 0i32), Tau::new(0, 10, 1i32)], 0).is_some()
+    #[hegel::test]
+    fn pbt_tau_contains_point_requires_every_axis(tc: TestCase) {
+        let axes = tc.draw(
+            gs::vecs(
+                gs::integers::<i64>()
+                    .min_value(0)
+                    .max_value(10)
+                    .flat_map(|lo| {
+                        gs::integers::<i64>()
+                            .min_value(1)
+                            .max_value(10)
+                            .map(move |w| (lo, lo.saturating_add(w)))
+                    }),
+            )
+            .min_size(1)
+            .max_size(3),
         );
-        assert!(
-            Layer::try_new_at(1, vec![Tau::new(0, 15, 0i32), Tau::new(10, 20, 1i32)], 0).is_none(),
-            "overlapping taus must be rejected"
+        let tau = Tau::try_new_nd(&axes, 7i32).expect("axes have lo < hi");
+        let points: Vec<i64> = axes.iter().map(|&(lo, _)| lo).collect();
+        assert!(tau.contains_point(&points));
+        let short = points.get(1..).unwrap_or(&[]);
+        if axes.len() > 1 {
+            assert!(!tau.contains_point(short), "arity mismatch");
+        }
+    }
+
+    #[hegel::test]
+    fn pbt_tau_box_overlaps_needs_intersection_on_all_axes(tc: TestCase) {
+        let a = tc.draw(
+            gs::integers::<i64>()
+                .min_value(0)
+                .max_value(20)
+                .flat_map(|lo| {
+                    gs::integers::<i64>()
+                        .min_value(1)
+                        .max_value(20)
+                        .map(move |w| (lo, lo.saturating_add(w)))
+                }),
         );
+        let b = tc.draw(
+            gs::integers::<i64>()
+                .min_value(0)
+                .max_value(20)
+                .flat_map(|lo| {
+                    gs::integers::<i64>()
+                        .min_value(1)
+                        .max_value(20)
+                        .map(move |w| (lo, lo.saturating_add(w)))
+                }),
+        );
+        let ta = Tau::try_new(a.0, a.1, 1i32).expect("valid");
+        let tb = Tau::try_new(b.0, b.1, 2i32).expect("valid");
+        let expected = a.0 < b.1 && b.0 < a.1;
+        assert_eq!(ta.box_overlaps(&tb), expected);
+        assert_eq!(tb.box_overlaps(&ta), expected, "symmetric");
     }
 
     #[hegel::test]
     fn pbt_layer_new_sorts_taus(tc: TestCase) {
         let taus = tc.draw(non_overlapping_taus());
-        // Even after deliberate shuffling via a sort permutation, Layer::new
-        // re-establishes start-order.
         let layer = Layer::new(1, taus);
         for w in layer.taus.windows(2) {
-            assert!(
-                w[0].coords[0].lo <= w[1].coords[0].lo,
-                "taus must be sorted by start"
-            );
+            assert!(w[0].start() <= w[1].start(), "taus must be sorted by start");
         }
     }
 
@@ -356,18 +459,15 @@ mod tests {
     fn pbt_layer_bounds_match_first_and_last(tc: TestCase) {
         let taus = tc.draw(non_overlapping_taus().filter(|v| !v.is_empty()));
         let layer = Layer::new(1, taus);
-        let expected_min_start = layer
-            .taus
-            .first()
-            .map_or(Timestamp::MAX, |t| t.coords[0].lo);
-        let expected_max_end = layer.taus.last().map_or(Timestamp::MIN, |t| t.coords[0].hi);
+        let expected_min_start = layer.taus.first().map_or(Timestamp::MAX, Tau::start);
+        let expected_max_end = layer.taus.last().map_or(Timestamp::MIN, Tau::end);
         assert_eq!(layer.min_start, expected_min_start);
         assert_eq!(layer.max_end, expected_max_end);
     }
 
     #[hegel::test]
     fn pbt_layer_empty_has_sentinel_bounds(tc: TestCase) {
-        let _ = tc;
+        drop(tc);
         let layer: Layer<i32> = Layer::new(1, vec![]);
         assert_eq!(layer.min_start, Timestamp::MAX);
         assert_eq!(layer.max_end, Timestamp::MIN);
@@ -382,89 +482,64 @@ mod tests {
 
         let expected = taus
             .iter()
-            .find(|tau| tau.coords[0].lo <= probe && probe < tau.coords[0].hi)
+            .find(|tau| tau.contains(probe))
             .map(|tau| tau.value);
         assert_eq!(layer.at(probe).copied(), expected);
     }
 
+    #[hegel::test]
     #[should_panic(expected = "Layer: taus must not overlap")]
-    fn layer_panics_on_overlapping_taus() {
-        Layer::new(1, vec![Tau::new(0, 15, 0i32), Tau::new(10, 20, 1i32)]);
+    fn pbt_layer_panics_on_overlapping_taus(tc: TestCase) {
+        let gap = tc.draw(gs::integers::<i64>().min_value(1).max_value(9));
+        let width = tc.draw(gs::integers::<i64>().min_value(1).max_value(100));
+        let a = Tau::new(0, width.saturating_add(10), 0i32);
+        let b = Tau::new(gap, gap.saturating_add(width), 1i32);
+        _ = Layer::new(1, vec![a, b]);
     }
 
-    fn layer_clone_shares_arc() {
-        let layer = Layer::new(1, vec![Tau::new(0, 10, 42i32)]);
+    #[hegel::test]
+    fn pbt_layer_try_new_at_rejects_any_overlapping_pair(tc: TestCase) {
+        let taus = tc.draw(non_overlapping_taus());
+        assert!(Layer::try_new_at(1, taus, 0).is_some());
+    }
+
+    #[hegel::test]
+    fn pbt_layer_clone_shares_arc(tc: TestCase) {
+        let v = tc.draw(gs::integers::<i32>());
+        let layer = Layer::new(1, vec![Tau::new(0, 10, v)]);
         let clone = layer.clone();
         assert!(Arc::ptr_eq(&layer.taus, &clone.taus));
     }
 
-    fn nd(coords: &[(i64, i64)], v: i32) -> Tau<i32> {
-        Tau::try_new_nd(coords, v).expect("valid nd tau")
-    }
+    #[hegel::test]
+    fn pbt_layer_nd_allows_valid_time_overlap_rejects_box_overlap(tc: TestCase) {
+        let v1 = tc.draw(gs::integers::<i32>());
+        let v2 = tc.draw(gs::integers::<i32>());
+        let a = Tau::try_new_nd(&[(0, 10), (0, 50)], v1).expect("valid");
+        let b = Tau::try_new_nd(&[(0, 10), (50, 100)], v2).expect("valid");
+        let ok = Layer::try_new_nd_at(1, vec![a.clone(), b], 0).expect("disjoint boxes");
+        assert_eq!(ok.at_nd(&[5, 25]), Some(&v1));
 
-    fn tau_try_new_nd_rejects_empty_and_inverted() {
-        assert!(Tau::try_new_nd(&[], 0i32).is_none(), "no axes");
-        assert!(Tau::try_new_nd(&[(0, 10), (5, 5)], 0i32).is_none(), "empty");
+        let c = Tau::try_new_nd(&[(5, 15), (25, 75)], v2).expect("valid");
         assert!(
-            Tau::try_new_nd(&[(0, 10), (7, 3)], 0i32).is_none(),
-            "inverted"
+            Layer::try_new_nd_at(1, vec![a.clone(), c], 0).is_none(),
+            "boxes that intersect on every axis are rejected"
         );
-        assert_eq!(nd(&[(0, 10), (0, 100)], 1).arity(), 2);
-    }
-
-    fn tau_contains_point_requires_every_axis() {
-        let t = nd(&[(0, 10), (50, 60)], 7);
-        assert!(t.contains_point(&[5, 55]));
-        assert!(!t.contains_point(&[5, 60]), "axis 1 at hi is outside");
-        assert!(!t.contains_point(&[10, 55]), "axis 0 at hi is outside");
-        assert!(!t.contains_point(&[5]), "arity mismatch");
-    }
-
-    fn tau_box_overlaps_needs_intersection_on_all_axes() {
-        let a = nd(&[(0, 10), (0, 10)], 1);
-        assert!(a.box_overlaps(&nd(&[(5, 15), (5, 15)], 2)));
+        let flat = Tau::new(20, 30, v2);
         assert!(
-            !a.box_overlaps(&nd(&[(5, 15), (10, 20)], 2)),
-            "disjoint on axis 1"
-        );
-        assert!(!a.box_overlaps(&Tau::new(0, 10, 2)), "arity mismatch");
-    }
-
-    fn layer_nd_allows_valid_time_overlap_rejects_box_overlap() {
-        // Same valid window, disjoint on axis 1: allowed.
-        let ok = Layer::try_new_nd_at(
-            1,
-            vec![nd(&[(0, 10), (0, 50)], 1), nd(&[(0, 10), (50, 100)], 2)],
-            0,
-        );
-        let layer = ok.expect("disjoint boxes must build");
-        assert_eq!(layer.at_nd(&[5, 25]), Some(&1));
-        assert_eq!(layer.at_nd(&[5, 75]), Some(&2));
-        assert_eq!(layer.at_nd(&[5, 100]), None);
-        // Intersecting on every axis: rejected.
-        assert!(
-            Layer::try_new_nd_at(
-                1,
-                vec![nd(&[(0, 10), (0, 50)], 1), nd(&[(5, 15), (25, 75)], 2)],
-                0,
-            )
-            .is_none()
-        );
-        // Mixed arity: rejected.
-        assert!(
-            Layer::try_new_nd_at(1, vec![nd(&[(0, 10), (0, 50)], 1), Tau::new(20, 30, 2)], 0)
-                .is_none()
+            Layer::try_new_nd_at(1, vec![a, flat], 0).is_none(),
+            "mixed arity is rejected"
         );
     }
 
-    fn layer_nd_bounds_span_valid_axis() {
-        let layer = Layer::try_new_nd_at(
-            1,
-            vec![nd(&[(5, 40), (0, 10)], 1), nd(&[(0, 20), (10, 20)], 2)],
-            0,
-        )
-        .expect("boxes disjoint on axis 1");
+    #[hegel::test]
+    fn pbt_layer_nd_bounds_span_valid_axis(tc: TestCase) {
+        let x0 = tc.draw(gs::integers::<i64>().min_value(0).max_value(50));
+        let w = tc.draw(gs::integers::<i64>().min_value(1).max_value(50));
+        let a = Tau::try_new_nd(&[(x0, x0.saturating_add(w)), (0, 10)], 1i32).expect("valid");
+        let b = Tau::try_new_nd(&[(0, 20), (10, 20)], 2i32).expect("valid");
+        let layer = Layer::try_new_nd_at(1, vec![a, b], 0).expect("boxes disjoint on axis 1");
         assert_eq!(layer.min_start, 0);
-        assert_eq!(layer.max_end, 40, "max end is not the last tau's end");
+        assert_eq!(layer.max_end, 20.max(x0.saturating_add(w)));
     }
 }

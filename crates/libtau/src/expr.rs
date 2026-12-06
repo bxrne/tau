@@ -27,22 +27,24 @@ pub enum Type {
 
 impl Type {
     /// Short lowercase tag used in schema persistence and error messages.
-    pub fn as_str(self) -> &'static str {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
         match self {
-            Type::Int => "int",
-            Type::Float => "float",
-            Type::Str => "str",
-            Type::Bool => "bool",
+            Self::Int => "int",
+            Self::Float => "float",
+            Self::Str => "str",
+            Self::Bool => "bool",
         }
     }
 
     /// Parse from `"int"`, `"float"`, `"str"`, or `"bool"`.
+    #[must_use]
     pub fn parse(s: &str) -> Option<Self> {
         match s {
-            "int" => Some(Type::Int),
-            "float" => Some(Type::Float),
-            "str" => Some(Type::Str),
-            "bool" => Some(Type::Bool),
+            "int" => Some(Self::Int),
+            "float" => Some(Self::Float),
+            "str" => Some(Self::Str),
+            "bool" => Some(Self::Bool),
             _ => None,
         }
     }
@@ -65,23 +67,25 @@ pub enum AggFunc {
 }
 
 impl AggFunc {
-    pub fn as_str(self) -> &'static str {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
         match self {
-            AggFunc::Min => "min",
-            AggFunc::Max => "max",
-            AggFunc::Avg => "avg",
-            AggFunc::Sum => "sum",
-            AggFunc::Count => "count",
+            Self::Min => "min",
+            Self::Max => "max",
+            Self::Avg => "avg",
+            Self::Sum => "sum",
+            Self::Count => "count",
         }
     }
 
+    #[must_use]
     pub fn parse(s: &str) -> Option<Self> {
         match s {
-            "min" => Some(AggFunc::Min),
-            "max" => Some(AggFunc::Max),
-            "avg" => Some(AggFunc::Avg),
-            "sum" => Some(AggFunc::Sum),
-            "count" => Some(AggFunc::Count),
+            "min" => Some(Self::Min),
+            "max" => Some(Self::Max),
+            "avg" => Some(Self::Avg),
+            "sum" => Some(Self::Sum),
+            "count" => Some(Self::Count),
             _ => None,
         }
     }
@@ -123,12 +127,12 @@ pub enum Expr {
     Ident(String),
     Unary {
         op: UnOp,
-        expr: Box<Expr>,
+        expr: Box<Self>,
     },
     Binary {
         op: BinOp,
-        lhs: Box<Expr>,
-        rhs: Box<Expr>,
+        lhs: Box<Self>,
+        rhs: Box<Self>,
     },
     /// Aggregate `lens` over the relative window `[t + rel_start, t + rel_end)`.
     Agg {
@@ -185,105 +189,113 @@ pub fn count(lens: impl Into<String>, rel_start: Timestamp, rel_end: Timestamp) 
 }
 
 impl Expr {
-    pub fn binary(op: BinOp, lhs: impl Into<Expr>, rhs: impl Into<Expr>) -> Self {
-        Expr::Binary {
+    pub fn binary(op: BinOp, lhs: impl Into<Self>, rhs: impl Into<Self>) -> Self {
+        Self::Binary {
             op,
             lhs: Box::new(lhs.into()),
             rhs: Box::new(rhs.into()),
         }
     }
 
-    pub fn unary(op: UnOp, expr: impl Into<Expr>) -> Self {
-        Expr::Unary {
+    pub fn unary(op: UnOp, expr: impl Into<Self>) -> Self {
+        Self::Unary {
             op,
             expr: Box::new(expr.into()),
         }
     }
 
-    pub fn eq(self, rhs: impl Into<Expr>) -> Self {
+    #[must_use]
+    pub fn eq(self, rhs: impl Into<Self>) -> Self {
         Self::binary(BinOp::Eq, self, rhs)
     }
 
-    pub fn ne(self, rhs: impl Into<Expr>) -> Self {
+    #[must_use]
+    pub fn ne(self, rhs: impl Into<Self>) -> Self {
         Self::binary(BinOp::NotEq, self, rhs)
     }
 
-    pub fn lt(self, rhs: impl Into<Expr>) -> Self {
+    #[must_use]
+    pub fn lt(self, rhs: impl Into<Self>) -> Self {
         Self::binary(BinOp::Lt, self, rhs)
     }
 
-    pub fn le(self, rhs: impl Into<Expr>) -> Self {
+    #[must_use]
+    pub fn le(self, rhs: impl Into<Self>) -> Self {
         Self::binary(BinOp::LtEq, self, rhs)
     }
 
-    pub fn gt(self, rhs: impl Into<Expr>) -> Self {
+    #[must_use]
+    pub fn gt(self, rhs: impl Into<Self>) -> Self {
         Self::binary(BinOp::Gt, self, rhs)
     }
 
-    pub fn ge(self, rhs: impl Into<Expr>) -> Self {
+    #[must_use]
+    pub fn ge(self, rhs: impl Into<Self>) -> Self {
         Self::binary(BinOp::GtEq, self, rhs)
     }
 
-    pub fn and(self, rhs: impl Into<Expr>) -> Self {
+    #[must_use]
+    pub fn and(self, rhs: impl Into<Self>) -> Self {
         Self::binary(BinOp::And, self, rhs)
     }
 
-    pub fn or(self, rhs: impl Into<Expr>) -> Self {
+    #[must_use]
+    pub fn or(self, rhs: impl Into<Self>) -> Self {
         Self::binary(BinOp::Or, self, rhs)
     }
 }
 
 impl<V: Into<Value>> From<V> for Expr {
     fn from(v: V) -> Self {
-        Expr::Lit(v.into())
+        Self::Lit(v.into())
     }
 }
 
-impl<R: Into<Expr>> Add<R> for Expr {
-    type Output = Expr;
-    fn add(self, rhs: R) -> Expr {
-        Expr::binary(BinOp::Add, self, rhs)
+impl<R: Into<Self>> Add<R> for Expr {
+    type Output = Self;
+    fn add(self, rhs: R) -> Self {
+        Self::binary(BinOp::Add, self, rhs)
     }
 }
 
-impl<R: Into<Expr>> Sub<R> for Expr {
-    type Output = Expr;
-    fn sub(self, rhs: R) -> Expr {
-        Expr::binary(BinOp::Sub, self, rhs)
+impl<R: Into<Self>> Sub<R> for Expr {
+    type Output = Self;
+    fn sub(self, rhs: R) -> Self {
+        Self::binary(BinOp::Sub, self, rhs)
     }
 }
 
-impl<R: Into<Expr>> Mul<R> for Expr {
-    type Output = Expr;
-    fn mul(self, rhs: R) -> Expr {
-        Expr::binary(BinOp::Mul, self, rhs)
+impl<R: Into<Self>> Mul<R> for Expr {
+    type Output = Self;
+    fn mul(self, rhs: R) -> Self {
+        Self::binary(BinOp::Mul, self, rhs)
     }
 }
 
-impl<R: Into<Expr>> Div<R> for Expr {
-    type Output = Expr;
-    fn div(self, rhs: R) -> Expr {
-        Expr::binary(BinOp::Div, self, rhs)
+impl<R: Into<Self>> Div<R> for Expr {
+    type Output = Self;
+    fn div(self, rhs: R) -> Self {
+        Self::binary(BinOp::Div, self, rhs)
     }
 }
 
-impl<R: Into<Expr>> Rem<R> for Expr {
-    type Output = Expr;
-    fn rem(self, rhs: R) -> Expr {
-        Expr::binary(BinOp::Mod, self, rhs)
+impl<R: Into<Self>> Rem<R> for Expr {
+    type Output = Self;
+    fn rem(self, rhs: R) -> Self {
+        Self::binary(BinOp::Mod, self, rhs)
     }
 }
 
 impl Neg for Expr {
-    type Output = Expr;
-    fn neg(self) -> Expr {
-        Expr::unary(UnOp::Neg, self)
+    type Output = Self;
+    fn neg(self) -> Self {
+        Self::unary(UnOp::Neg, self)
     }
 }
 
 impl Not for Expr {
-    type Output = Expr;
-    fn not(self) -> Expr {
-        Expr::unary(UnOp::Not, self)
+    type Output = Self;
+    fn not(self) -> Self {
+        Self::unary(UnOp::Not, self)
     }
 }

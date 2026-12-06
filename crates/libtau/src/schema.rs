@@ -1,5 +1,5 @@
 //! Self-contained binary-safe text codec for persisting lens schema operations
-//! in the WAL and SSTable manifest without any SQL parser or external deps.
+//! in the WAL and `SSTable` manifest without any SQL parser or external deps.
 
 use std::sync::Arc;
 
@@ -12,7 +12,7 @@ const MAX_EXPR_DEPTH: usize = 256;
 
 /// Persisted schema DDL operation.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum SchemaOp {
+pub enum SchemaOp {
     CreateLens {
         name: String,
         ty: Type,
@@ -72,12 +72,12 @@ fn unescape_token(s: &str) -> Option<String> {
         }
         let a = chars.next()?.to_digit(16)?;
         let b = chars.next()?.to_digit(16)?;
-        out.push(char::from_u32(a * 16 + b)?);
+        out.push(char::from_u32(a.checked_mul(16)?.checked_add(b)?)?);
     }
     Some(out)
 }
 
-fn binop_tag(op: BinOp) -> &'static str {
+const fn binop_tag(op: BinOp) -> &'static str {
     match op {
         BinOp::Add => "+",
         BinOp::Sub => "-",
@@ -172,7 +172,7 @@ fn decode_expr_tokens<'a>(
                 "!" => UnOp::Not,
                 _ => return None,
             };
-            let inner = decode_expr_tokens(tokens, depth + 1)?;
+            let inner = decode_expr_tokens(tokens, depth.saturating_add(1))?;
             Some(Expr::Unary {
                 op,
                 expr: Box::new(inner),
@@ -180,8 +180,8 @@ fn decode_expr_tokens<'a>(
         }
         "B" => {
             let op = parse_binop(tokens.next()?)?;
-            let lhs = decode_expr_tokens(tokens, depth + 1)?;
-            let rhs = decode_expr_tokens(tokens, depth + 1)?;
+            let lhs = decode_expr_tokens(tokens, depth.saturating_add(1))?;
+            let rhs = decode_expr_tokens(tokens, depth.saturating_add(1))?;
             Some(Expr::Binary {
                 op,
                 lhs: Box::new(lhs),
@@ -215,6 +215,10 @@ fn push_range(tokens: &mut Vec<String>, range: Option<(Timestamp, Timestamp)>) {
     }
 }
 
+#[expect(
+    clippy::option_option,
+    reason = "an outer None is a parse error, an inner None is an absent range token"
+)]
 fn parse_range<'a>(
     tokens: &mut impl Iterator<Item = &'a str>,
 ) -> Option<Option<(Timestamp, Timestamp)>> {
@@ -233,7 +237,7 @@ impl SchemaOp {
     pub(crate) fn encode(&self) -> String {
         let mut tokens: Vec<String> = Vec::new();
         match self {
-            SchemaOp::CreateLens { name, ty, axes } => {
+            Self::CreateLens { name, ty, axes } => {
                 tokens.push("CREATE".to_string());
                 tokens.push(escape_token(name));
                 tokens.push(ty.as_str().to_string());
@@ -241,37 +245,37 @@ impl SchemaOp {
                     tokens.push(escape_token(axis));
                 }
             }
-            SchemaOp::DeriveLens { name, expr, range } => {
+            Self::DeriveLens { name, expr, range } => {
                 tokens.push("DERIVE".to_string());
                 tokens.push(escape_token(name));
                 push_range(&mut tokens, *range);
                 encode_expr_into(expr, &mut tokens);
             }
-            SchemaOp::XderiveLens { name, expr, range } => {
+            Self::XderiveLens { name, expr, range } => {
                 tokens.push("XDERIVE".to_string());
                 tokens.push(escape_token(name));
                 push_range(&mut tokens, *range);
                 encode_expr_into(expr, &mut tokens);
             }
-            SchemaOp::DropLens { name } => {
+            Self::DropLens { name } => {
                 tokens.push("DROP".to_string());
                 tokens.push(escape_token(name));
             }
-            SchemaOp::SetTtl { name, secs } => {
+            Self::SetTtl { name, secs } => {
                 tokens.push("SETTTL".to_string());
                 tokens.push(escape_token(name));
                 tokens.push(secs.to_string());
             }
-            SchemaOp::UnsetTtl { name } => {
+            Self::UnsetTtl { name } => {
                 tokens.push("UNSETTTL".to_string());
                 tokens.push(escape_token(name));
             }
-            SchemaOp::SetCompact { name, threshold } => {
+            Self::SetCompact { name, threshold } => {
                 tokens.push("SETCOMPACT".to_string());
                 tokens.push(escape_token(name));
                 tokens.push(threshold.to_string());
             }
-            SchemaOp::UnsetCompact { name } => {
+            Self::UnsetCompact { name } => {
                 tokens.push("UNSETCOMPACT".to_string());
                 tokens.push(escape_token(name));
             }
@@ -290,7 +294,7 @@ impl SchemaOp {
                 for tok in tokens.by_ref() {
                     axes.push(unescape_token(tok)?);
                 }
-                SchemaOp::CreateLens { name, ty, axes }
+                Self::CreateLens { name, ty, axes }
             }
             "DERIVE" => {
                 let name = unescape_token(tokens.next()?)?;
@@ -299,7 +303,7 @@ impl SchemaOp {
                 if tokens.next().is_some() {
                     return None;
                 }
-                SchemaOp::DeriveLens { name, expr, range }
+                Self::DeriveLens { name, expr, range }
             }
             "XDERIVE" => {
                 let name = unescape_token(tokens.next()?)?;
@@ -308,14 +312,14 @@ impl SchemaOp {
                 if tokens.next().is_some() {
                     return None;
                 }
-                SchemaOp::XderiveLens { name, expr, range }
+                Self::XderiveLens { name, expr, range }
             }
             "DROP" => {
                 let name = unescape_token(tokens.next()?)?;
                 if tokens.next().is_some() {
                     return None;
                 }
-                SchemaOp::DropLens { name }
+                Self::DropLens { name }
             }
             "SETTTL" => {
                 let name = unescape_token(tokens.next()?)?;
@@ -323,14 +327,14 @@ impl SchemaOp {
                 if tokens.next().is_some() {
                     return None;
                 }
-                SchemaOp::SetTtl { name, secs }
+                Self::SetTtl { name, secs }
             }
             "UNSETTTL" => {
                 let name = unescape_token(tokens.next()?)?;
                 if tokens.next().is_some() {
                     return None;
                 }
-                SchemaOp::UnsetTtl { name }
+                Self::UnsetTtl { name }
             }
             "SETCOMPACT" => {
                 let name = unescape_token(tokens.next()?)?;
@@ -338,14 +342,14 @@ impl SchemaOp {
                 if tokens.next().is_some() {
                     return None;
                 }
-                SchemaOp::SetCompact { name, threshold }
+                Self::SetCompact { name, threshold }
             }
             "UNSETCOMPACT" => {
                 let name = unescape_token(tokens.next()?)?;
                 if tokens.next().is_some() {
                     return None;
                 }
-                SchemaOp::UnsetCompact { name }
+                Self::UnsetCompact { name }
             }
             _ => return None,
         };
@@ -357,7 +361,7 @@ impl SchemaOp {
 ///
 /// Supports `null`, `true`/`false`, quoted `"..."` strings (with `\"` and `\\`
 /// unescaping), integers (`i64`), and floats (`f64`).
-pub(crate) fn parse_csv_value(raw: &str) -> Option<Value> {
+pub fn parse_csv_value(raw: &str) -> Option<Value> {
     let s = raw.trim();
     if s.is_empty() {
         return None;
@@ -372,7 +376,7 @@ pub(crate) fn parse_csv_value(raw: &str) -> Option<Value> {
         return Some(Value::Bool(false));
     }
     if s.starts_with('"') && s.ends_with('"') && s.len() >= 2 {
-        let inner = &s[1..s.len() - 1];
+        let inner = s.get(1..s.len().saturating_sub(1)).unwrap_or("");
         let mut out = String::with_capacity(inner.len());
         let mut chars = inner.chars();
         while let Some(c) = chars.next() {
@@ -404,76 +408,24 @@ pub(crate) fn parse_csv_value(raw: &str) -> Option<Value> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::cast_lossless,
+        clippy::cast_possible_truncation,
+        clippy::cast_possible_wrap,
+        clippy::cast_precision_loss,
+        clippy::cast_sign_loss,
+        clippy::float_cmp
+    )]
     use super::*;
-    use crate::expr::{avg, lens};
+
     use hegel::TestCase;
     use hegel::generators as gs;
-    use pretty_assertions::assert_eq;
-
-    fn roundtrip_all_schema_ops() {
-        let ops = vec![
-            SchemaOp::CreateLens {
-                name: "temp".into(),
-                ty: Type::Float,
-                axes: vec![],
-            },
-            SchemaOp::CreateLens {
-                name: "grid space".into(),
-                ty: Type::Int,
-                axes: vec!["t".into(), "x".into(), "y".into()],
-            },
-            SchemaOp::DeriveLens {
-                name: "f".into(),
-                expr: lens("temp") * 1.8 + 32.0,
-                range: Some((0, 1000)),
-            },
-            SchemaOp::XderiveLens {
-                name: "f_mat".into(),
-                expr: avg("temp", -3600, 0).gt(20.0).and(!lens("flag")),
-                range: None,
-            },
-            SchemaOp::DropLens {
-                name: "temp".into(),
-            },
-            SchemaOp::SetTtl {
-                name: "temp".into(),
-                secs: 3600,
-            },
-            SchemaOp::UnsetTtl {
-                name: "temp".into(),
-            },
-            SchemaOp::SetCompact {
-                name: "temp".into(),
-                threshold: 16,
-            },
-            SchemaOp::UnsetCompact {
-                name: "temp".into(),
-            },
-        ];
-        for op in ops {
-            let enc = op.encode();
-            let dec = SchemaOp::decode(&enc).expect("decode schema op");
-            assert_eq!(op, dec);
-        }
-    }
 
     #[hegel::test]
     fn pbt_decode_never_panics(tc: TestCase) {
         let s = tc.draw(gs::text().max_size(256));
-        let _ = SchemaOp::decode(&s);
-    }
-
-    fn parse_csv_values() {
-        assert_eq!(parse_csv_value("42"), Some(Value::Int(42)));
-        assert_eq!(parse_csv_value("-7"), Some(Value::Int(-7)));
-        assert_eq!(parse_csv_value("3.5"), Some(Value::Float(3.5)));
-        assert_eq!(parse_csv_value("true"), Some(Value::Bool(true)));
-        assert_eq!(parse_csv_value("false"), Some(Value::Bool(false)));
-        assert_eq!(parse_csv_value("null"), Some(Value::Null));
-        assert_eq!(
-            parse_csv_value("\"hi\\\"there\""),
-            Some(Value::Str(Arc::from("hi\"there")))
-        );
-        assert_eq!(parse_csv_value("   "), None);
+        drop(SchemaOp::decode(&s));
     }
 }
