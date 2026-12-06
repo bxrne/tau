@@ -17,27 +17,25 @@ CSV = Path(__file__).with_name("readings.csv")
 kernel = tau.Tau()
 kernel.create_database("capture")
 kernel.use_database("capture")
-kernel.create_lens("cpu", "int")
-kernel.create_lens("temp", "float")
+cpu = kernel.create_lens("cpu", "int")
+temp = kernel.create_lens("temp", "float")
 
 with CSV.open(newline="") as f:
     for row in csv.DictReader(f):
         start, end = int(row["start"]), int(row["end"])
-        kernel.append("cpu", start, end, int(row["cpu"]))
-        kernel.append("temp", start, end, float(row["temp"]))
+        cpu.append(start, end, int(row["cpu"]))
+        temp.append(start, end, float(row["temp"]))
 
 # Point lookups: the segment covering each timestamp.
 for t in (90, 390, 690):
-    cpu = kernel.at("cpu", t)
-    temp = kernel.at("temp", t)
-    print(f"AT {t:>3}s cpu={cpu} temp={temp}")
+    print(f"AT {t:>3}s cpu={cpu.at(t)} temp={temp.at(t)}")
 
 # Range sweep: (start, end, value) tuples for the hot window.
-print("RANGE temp 300-600:", kernel.range("temp", 300, 600))
+print("RANGE temp 300-600:", temp.range(300, 600))
 
 # Unknown lens raises TauError.
 try:
-    kernel.at("missing", 0)
+    kernel.lens("missing").at(0)
 except tau.TauError as err:
     print("TauError:", err)
 

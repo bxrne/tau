@@ -8,6 +8,7 @@ import tempfile
 from pathlib import Path
 
 import hypothesis.strategies as st
+import pytest
 from hypothesis import given, settings
 
 import tau
@@ -55,11 +56,11 @@ def reference(rows, probe):
 @given(rows=INTERVALS, probe=st.integers(min_value=-2000, max_value=2000))
 def test_append_then_at_matches_reference(rows, probe):
     engine = tau.Tau()
-    engine.create_lens("x", "int")
+    x = engine.create_lens("x", "int")
     data = non_overlapping(rows)
     for s, e, v in data:
-        engine.append("x", s, e, v)
-    assert engine.at("x", probe) == reference(data, probe)
+        x.append(s, e, v)
+    assert x.at(probe) == reference(data, probe)
 
 
 @settings(deadline=None, max_examples=50)
@@ -67,17 +68,17 @@ def test_append_then_at_matches_reference(rows, probe):
 def test_scalar_round_trips(value):
     engine = tau.Tau()
     if value is None:
-        engine.create_lens("v", "int")
+        v = engine.create_lens("v", "int")
     elif isinstance(value, bool):
-        engine.create_lens("v", "bool")
+        v = engine.create_lens("v", "bool")
     elif isinstance(value, int):
-        engine.create_lens("v", "int")
+        v = engine.create_lens("v", "int")
     elif isinstance(value, float):
-        engine.create_lens("v", "float")
+        v = engine.create_lens("v", "float")
     else:
-        engine.create_lens("v", "str")
-    engine.append("v", 0, 10, value)
-    got = engine.at("v", 5)
+        v = engine.create_lens("v", "str")
+    v.append(0, 10, value)
+    got = v.at(5)
     if value is None:
         assert got is None
     elif isinstance(value, float):
@@ -91,27 +92,27 @@ def test_scalar_round_trips(value):
 @given(b=st.booleans())
 def test_bool_is_not_int(b):
     engine = tau.Tau()
-    engine.create_lens("flag", "bool")
-    engine.append("flag", 0, 10, b)
-    assert engine.at("flag", 5) is b
+    flag = engine.create_lens("flag", "bool")
+    flag.append(0, 10, b)
+    assert flag.at(5) is b
 
 
 @settings(deadline=None, max_examples=50)
 @given(rows=INTERVALS, probe=st.integers(min_value=-2000, max_value=2000))
 def test_correction_and_as_of(rows, probe):
     engine = tau.Tau()
-    engine.create_lens("px", "int")
+    px = engine.create_lens("px", "int")
     data = non_overlapping(rows)
     if not data:
         return
     engine.set_fixed_clock_ms(1_000)
     for s, e, v in data:
-        engine.append("px", s, e, v)
+        px.append(s, e, v)
     engine.set_fixed_clock_ms(2_000)
     s, e, _ = data[0]
-    engine.append("px", s, e, 999)
-    assert engine.at_as_of("px", probe, 1_500) == reference(data, probe)
-    assert engine.at("px", probe) == reference(data + [(s, e, 999)], probe)
+    px.append(s, e, 999)
+    assert px.at(probe, as_of=1_500) == reference(data, probe)
+    assert px.at(probe) == reference(data + [(s, e, 999)], probe)
     engine.set_fixed_clock_ms(None)
 
 
@@ -119,14 +120,14 @@ def test_correction_and_as_of(rows, probe):
 @given(rows=INTERVALS)
 def test_range_matches_point_lookups(rows):
     engine = tau.Tau()
-    engine.create_lens("x", "int")
+    x = engine.create_lens("x", "int")
     data = non_overlapping(rows)
     for s, e, v in data:
-        engine.append("x", s, e, v)
-    segments = engine.range("x", 0, 100)
+        x.append(s, e, v)
+    segments = x.range(0, 100)
     for s, e, v in segments:
         assert 0 <= s < e <= 100
-        assert engine.at("x", s) == v
+        assert x.at(s) == v
 
 
 @settings(deadline=None, max_examples=30)
@@ -146,33 +147,33 @@ def test_lens_indexing_matches_methods(rows):
 @given(a=I64, b=st.integers(min_value=1, max_value=100))
 def test_derived_equals_materialised(a, b):
     engine = tau.Tau()
-    engine.create_lens("src", "int")
-    engine.append("src", 0, 10, a)
-    engine.derive("lazy", engine["src"] * 2)
-    engine.xderive("eager", engine["src"] * 2, (0, 10))
+    src = engine.create_lens("src", "int")
+    src.append(0, 10, a)
+    lazy = engine.derive("lazy", src * 2)
+    eager = engine.xderive("eager", src * 2, (0, 10))
     for t in range(10):
-        assert engine.at("lazy", t) == engine.at("eager", t)
+        assert lazy.at(t) == eager.at(t)
 
 
 @settings(deadline=None, max_examples=30)
 @given(rows=INTERVALS, commit=st.booleans())
 def test_transaction_commits_all_or_nothing(rows, commit):
     engine = tau.Tau()
-    engine.create_lens("x", "int")
+    x = engine.create_lens("x", "int")
     data = non_overlapping(rows)
     if not data:
         return
     try:
         with engine.transaction():
             for s, e, v in data:
-                engine.append("x", s, e, v)
+                x.append(s, e, v)
             if not commit:
                 raise RuntimeError("rollback")
     except RuntimeError:
         pass
     s, _, v = data[0]
     expected = v if commit else None
-    assert engine.at("x", s) == expected
+    assert x.at(s) == expected
 
 
 @settings(deadline=None, max_examples=20)
@@ -182,12 +183,12 @@ def test_wal_survives_reopen(rows, probe):
     with tempfile.TemporaryDirectory() as tmp:
         path = str(Path(tmp) / "tau.wal")
         engine = tau.Tau.open_wal(path)
-        engine.create_lens("x", "int")
+        x = engine.create_lens("x", "int")
         for s, e, v in data:
-            engine.append("x", s, e, v)
-        del engine
+            x.append(s, e, v)
+        del x, engine
         reopened = tau.Tau.open_wal(path)
-        assert reopened.at("x", probe) == reference(data, probe)
+        assert reopened.lens("x").at(probe) == reference(data, probe)
 
 
 @settings(deadline=None, max_examples=20)
@@ -197,14 +198,14 @@ def test_backup_and_restore(rows, probe):
     with tempfile.TemporaryDirectory() as tmp:
         path = str(Path(tmp) / "backup.wal")
         engine = tau.Tau()
-        engine.create_lens("x", "int")
+        x = engine.create_lens("x", "int")
         for s, e, v in data:
-            engine.append("x", s, e, v)
+            x.append(s, e, v)
         engine.backup("default", path)
         restored = tau.Tau()
         restored.restore("copy", path)
         restored.use_database("copy")
-        assert restored.at("x", probe) == reference(data, probe)
+        assert restored.lens("x").at(probe) == reference(data, probe)
 
 
 @settings(deadline=None, max_examples=20)
@@ -215,16 +216,16 @@ def test_wal_fault_leaves_memory_untouched(rows):
         return
     with tempfile.TemporaryDirectory() as tmp:
         engine = tau.Tau.open_wal(str(Path(tmp) / "tau.wal"))
-        engine.create_lens("x", "int")
+        x = engine.create_lens("x", "int")
         s, e, v = data[0]
         engine.arm_wal_write_failure(1)
         try:
-            engine.append("x", s, e, v)
+            x.append(s, e, v)
         except tau.TauError:
             pass
-        assert engine.at("x", s) is None
-        engine.append("x", s, e, v)
-        assert engine.at("x", s) == v
+        assert x.at(s) is None
+        x.append(s, e, v)
+        assert x.at(s) == v
 
 
 @settings(deadline=None, max_examples=20)
@@ -240,3 +241,36 @@ def test_multidimensional_lens(rows):
     for s, e, d0, d1, v in cells:
         assert lens.at_nd([s, d0]) == v
         assert lens.at_nd([s, d1 - 1]) == v
+
+
+@settings(deadline=None, max_examples=30)
+@given(value=st.integers(min_value=-(2**63), max_value=2**63 - 1))
+def test_numpy_int_scalar(value):
+    np = pytest.importorskip("numpy")
+    engine = tau.Tau()
+    x = engine.create_lens("x", "int")
+    x.append(0, 10, np.int64(value))
+    assert x.at(5) == value
+
+
+@settings(deadline=None, max_examples=30)
+@given(value=st.floats(allow_nan=False, allow_infinity=False))
+def test_numpy_float_scalar(value):
+    np = pytest.importorskip("numpy")
+    engine = tau.Tau()
+    x = engine.create_lens("x", "float")
+    x.append(0, 10, np.float64(value))
+    got = x.at(5)
+    assert isinstance(got, float)
+    assert math.isclose(got, value)
+
+
+@settings(deadline=None, max_examples=20)
+@given(b=st.booleans())
+def test_numpy_bool_scalar(b):
+    np = pytest.importorskip("numpy")
+    engine = tau.Tau()
+    x = engine.create_lens("x", "bool")
+    x.append(0, 10, np.bool_(b))
+    assert x.at(5) is b
+

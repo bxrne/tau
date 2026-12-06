@@ -53,7 +53,9 @@ fn parse_agg(name: &str) -> PyResult<AggFunc> {
 /// Convert a Python scalar to a Tau `Value`.
 ///
 /// `bool` is checked before `int` because Python `bool` is a subclass of
-/// `int`. Without that order, `True` would become `Value::Int(1)`.
+/// `int`. Without that order, `True` would become `Value::Int(1)`. After the
+/// builtin types, the fallbacks accept numpy scalars: `numpy.bool_`,
+/// `numpy.int*`, `numpy.float*` and `numpy.str_`.
 fn py_to_value(obj: &Bound<'_, PyAny>) -> PyResult<Value> {
     if obj.is_none() {
         return Ok(Value::Null);
@@ -69,6 +71,18 @@ fn py_to_value(obj: &Bound<'_, PyAny>) -> PyResult<Value> {
     }
     if obj.is_instance_of::<PyString>() {
         let s = obj.extract::<String>()?;
+        return Ok(Value::Str(Arc::from(s.as_str())));
+    }
+    if let Ok(b) = obj.extract::<bool>() {
+        return Ok(Value::Bool(b));
+    }
+    if let Ok(i) = obj.extract::<i64>() {
+        return Ok(Value::Int(i));
+    }
+    if let Ok(f) = obj.extract::<f64>() {
+        return Ok(Value::Float(f));
+    }
+    if let Ok(s) = obj.extract::<String>() {
         return Ok(Value::Str(Arc::from(s.as_str())));
     }
     Err(PyTypeError::new_err(format!(
@@ -117,10 +131,6 @@ fn layers_to_py(py: Python<'_>, layers: Vec<libtau::LayerInfo>) -> PyResult<Py<P
     Ok(list.unbind().into_any())
 }
 
-// ---------------------------------------------------------------------------
-// Expr
-// ---------------------------------------------------------------------------
-
 /// A composable temporal expression.
 #[pyclass(name = "Expr", frozen)]
 #[derive(Clone)]
@@ -141,7 +151,7 @@ impl AsExpr for PyExpr {
 
 impl AsExpr for PyLens {
     fn as_expr(&self) -> Expr {
-        libtau::lens(&self.name)
+        Expr::ident(&self.name)
     }
 }
 
@@ -157,19 +167,10 @@ fn to_expr(obj: &Bound<'_, PyAny>) -> PyResult<Expr> {
         return Ok(e.inner.clone());
     }
     if let Ok(l) = obj.extract::<PyRef<'_, PyLens>>() {
-        return Ok(libtau::lens(&l.name));
+        return Ok(Expr::ident(&l.name));
     }
-    if obj.is_instance_of::<PyBool>() {
-        return Ok(libtau::lit(obj.extract::<bool>()?));
-    }
-    if obj.is_instance_of::<PyInt>() {
-        return Ok(libtau::lit(obj.extract::<i64>()?));
-    }
-    if obj.is_instance_of::<PyFloat>() {
-        return Ok(libtau::lit(obj.extract::<f64>()?));
-    }
-    if obj.is_instance_of::<PyString>() {
-        return Ok(libtau::lit(obj.extract::<String>()?));
+    if let Ok(v) = py_to_value(obj) {
+        return Ok(Expr::Lit(v));
     }
     Err(PyTypeError::new_err(format!(
         "cannot use {} in a tau expression",
@@ -281,10 +282,6 @@ impl PyExpr {
 
 impl_expr_ops!(PyExpr);
 
-// ---------------------------------------------------------------------------
-// Lens
-// ---------------------------------------------------------------------------
-
 /// A named handle to one lens of an engine.
 #[pyclass(name = "Lens", frozen)]
 struct PyLens {
@@ -303,7 +300,7 @@ impl PyLens {
     /// This lens as an expression.
     fn expr(&self) -> PyExpr {
         PyExpr {
-            inner: libtau::lens(&self.name),
+            inner: Expr::ident(&self.name),
         }
     }
 
@@ -315,16 +312,20 @@ impl PyLens {
     fn __getitem__(&self, key: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         let py = key.py();
         if let Ok(t) = key.extract::<i64>() {
-            let v = self.engine.at(&self.name, t).map_err(exec_err)?;
+            let engine = Arc::clone(&self.engine);
+            let name = self.name.clone();
+            let v = py
+                .detach(move || engine.lens(&name).at(t))
+                .map_err(exec_err)?;
             return Ok(value_to_py(py, v.as_ref()));
         }
         if let Ok(slice) = key.cast::<PySlice>() {
             let start: i64 = slice.getattr("start")?.extract()?;
             let stop: i64 = slice.getattr("stop")?.extract()?;
-            let segs = self
-                .engine
-                .range(&self.name, start, stop)
-                .collect()
+            let engine = Arc::clone(&self.engine);
+            let name = self.name.clone();
+            let segs = py
+                .detach(move || engine.lens(&name).range(start, stop).collect())
                 .map_err(exec_err)?;
             return segments_to_py(py, segs);
         }
@@ -332,38 +333,50 @@ impl PyLens {
     }
 
     /// Append one interval as a new layer.
-    fn append(&self, start: i64, end: i64, value: &Bound<'_, PyAny>) -> PyResult<()> {
+    fn append(
+        &self,
+        py: Python<'_>,
+        start: i64,
+        end: i64,
+        value: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
         let v = py_to_value(value)?;
-        self.engine
-            .append(&self.name, start, end, v)
+        let engine = Arc::clone(&self.engine);
+        let name = self.name.clone();
+        py.detach(move || engine.lens(&name).append(start, end, v))
             .map_err(exec_err)
     }
 
     /// Append several non-overlapping intervals as one layer.
-    fn append_batch(&self, taus: Vec<TauRow<'_>>) -> PyResult<()> {
+    fn append_batch(&self, py: Python<'_>, taus: Vec<TauRow<'_>>) -> PyResult<()> {
         let mut converted = Vec::with_capacity(taus.len());
         for (s, e, v) in taus {
             converted.push((s, e, py_to_value(&v)?));
         }
-        self.engine
-            .append_batch(&self.name, converted)
+        let engine = Arc::clone(&self.engine);
+        let name = self.name.clone();
+        py.detach(move || engine.lens(&name).append_batch(converted))
             .map_err(exec_err)
     }
 
     /// Append N-dimensional orthotopes as one layer.
-    fn append_nd(&self, taus: Vec<NdRow<'_>>) -> PyResult<()> {
+    fn append_nd(&self, py: Python<'_>, taus: Vec<NdRow<'_>>) -> PyResult<()> {
         let mut converted = Vec::with_capacity(taus.len());
         for (coords, v) in taus {
             converted.push((coords, py_to_value(&v)?));
         }
-        self.engine
-            .append_nd(&self.name, converted)
+        let engine = Arc::clone(&self.engine);
+        let name = self.name.clone();
+        py.detach(move || engine.lens(&name).append_nd(converted))
             .map_err(exec_err)
     }
 
     /// Bulk-load a CSV file into this lens.
-    fn copy_csv(&self, path: PathBuf) -> PyResult<()> {
-        self.engine.copy_csv(&self.name, path).map_err(exec_err)
+    fn copy_csv(&self, py: Python<'_>, path: PathBuf) -> PyResult<()> {
+        let engine = Arc::clone(&self.engine);
+        let name = self.name.clone();
+        py.detach(move || engine.lens(&name).copy_csv(path))
+            .map_err(exec_err)
     }
 
     /// Point lookup at valid time `t`.
@@ -375,25 +388,28 @@ impl PyLens {
         as_of: Option<i64>,
         layer_id: Option<u64>,
     ) -> PyResult<Py<PyAny>> {
-        let v = match (as_of, layer_id) {
-            (Some(a), _) => self.engine.at_as_of(&self.name, t, a),
-            (_, Some(id)) => self.engine.at_layer(&self.name, t, id),
-            _ => self.engine.at(&self.name, t),
-        }
-        .map_err(exec_err)?;
+        let engine = Arc::clone(&self.engine);
+        let name = self.name.clone();
+        let v = py
+            .detach(move || {
+                let handle = engine.lens(&name);
+                match (as_of, layer_id) {
+                    (Some(a), _) => handle.at_as_of(t, a),
+                    (_, Some(id)) => handle.at_layer(t, id),
+                    _ => handle.at(t),
+                }
+            })
+            .map_err(exec_err)?;
         Ok(value_to_py(py, v.as_ref()))
     }
 
     /// N-dimensional point lookup.
     #[pyo3(signature = (coords, *, as_of = None))]
-    #[expect(
-        clippy::needless_pass_by_value,
-        reason = "PyO3 extracts these owned containers from Python objects"
-    )]
     fn at_nd(&self, py: Python<'_>, coords: Vec<i64>, as_of: Option<i64>) -> PyResult<Py<PyAny>> {
-        let v = self
-            .engine
-            .at_nd(&self.name, &coords, as_of)
+        let engine = Arc::clone(&self.engine);
+        let name = self.name.clone();
+        let v = py
+            .detach(move || engine.lens(&name).at_nd(&coords, as_of))
             .map_err(exec_err)?;
         Ok(value_to_py(py, v.as_ref()))
     }
@@ -410,24 +426,27 @@ impl PyLens {
         offset: Option<usize>,
     ) -> PyResult<Py<PyAny>> {
         let filter = r#where.map(to_expr).transpose()?;
-        let mut query = self.engine.range(&self.name, start, end);
-        if let Some(f) = filter {
-            query = query.filter(f);
-        }
-        if let Some(n) = limit {
-            query = query.limit(n);
-        }
-        if let Some(n) = offset {
-            query = query.offset(n);
-        }
-        segments_to_py(py, query.collect().map_err(exec_err)?)
+        let engine = Arc::clone(&self.engine);
+        let name = self.name.clone();
+        let segs = py
+            .detach(move || {
+                let mut query = engine.lens(&name).range(start, end);
+                if let Some(f) = filter {
+                    query = query.filter(f);
+                }
+                if let Some(n) = limit {
+                    query = query.limit(n);
+                }
+                if let Some(n) = offset {
+                    query = query.offset(n);
+                }
+                query.collect()
+            })
+            .map_err(exec_err)?;
+        segments_to_py(py, segs)
     }
 
     /// N-dimensional range scan with the remaining axes fixed.
-    #[expect(
-        clippy::needless_pass_by_value,
-        reason = "PyO3 extracts these owned containers from Python objects"
-    )]
     fn range_nd(
         &self,
         py: Python<'_>,
@@ -435,9 +454,10 @@ impl PyLens {
         end: i64,
         fixed: Vec<i64>,
     ) -> PyResult<Py<PyAny>> {
-        let segs = self
-            .engine
-            .range_nd(&self.name, start, end, &fixed)
+        let engine = Arc::clone(&self.engine);
+        let name = self.name.clone();
+        let segs = py
+            .detach(move || engine.lens(&name).range_nd(start, end, &fixed))
             .map_err(exec_err)?;
         segments_to_py(py, segs)
     }
@@ -445,98 +465,148 @@ impl PyLens {
     /// Aggregate over `[start, end)`.
     fn reduce(&self, py: Python<'_>, start: i64, end: i64, func: &str) -> PyResult<Py<PyAny>> {
         let agg = parse_agg(func)?;
-        let v = self
-            .engine
-            .reduce(&self.name, start, end, agg)
+        let engine = Arc::clone(&self.engine);
+        let name = self.name.clone();
+        let v = py
+            .detach(move || engine.lens(&name).reduce(start, end, agg))
             .map_err(exec_err)?;
         Ok(value_to_py(py, v.as_ref()))
     }
 
     /// Minimum over `[start, end)`.
     fn min(&self, py: Python<'_>, start: i64, end: i64) -> PyResult<Py<PyAny>> {
-        let v = self
-            .engine
-            .reduce(&self.name, start, end, AggFunc::Min)
+        let engine = Arc::clone(&self.engine);
+        let name = self.name.clone();
+        let v = py
+            .detach(move || engine.lens(&name).min(start, end))
             .map_err(exec_err)?;
         Ok(value_to_py(py, v.as_ref()))
     }
 
     /// Maximum over `[start, end)`.
     fn max(&self, py: Python<'_>, start: i64, end: i64) -> PyResult<Py<PyAny>> {
-        let v = self
-            .engine
-            .reduce(&self.name, start, end, AggFunc::Max)
+        let engine = Arc::clone(&self.engine);
+        let name = self.name.clone();
+        let v = py
+            .detach(move || engine.lens(&name).max(start, end))
             .map_err(exec_err)?;
         Ok(value_to_py(py, v.as_ref()))
     }
 
     /// Time-weighted mean over `[start, end)`.
     fn avg(&self, py: Python<'_>, start: i64, end: i64) -> PyResult<Py<PyAny>> {
-        let v = self
-            .engine
-            .reduce(&self.name, start, end, AggFunc::Avg)
+        let engine = Arc::clone(&self.engine);
+        let name = self.name.clone();
+        let v = py
+            .detach(move || engine.lens(&name).avg(start, end))
             .map_err(exec_err)?;
         Ok(value_to_py(py, v.as_ref()))
     }
 
     /// Sum over `[start, end)`.
     fn sum(&self, py: Python<'_>, start: i64, end: i64) -> PyResult<Py<PyAny>> {
-        let v = self
-            .engine
-            .reduce(&self.name, start, end, AggFunc::Sum)
+        let engine = Arc::clone(&self.engine);
+        let name = self.name.clone();
+        let v = py
+            .detach(move || engine.lens(&name).sum(start, end))
             .map_err(exec_err)?;
         Ok(value_to_py(py, v.as_ref()))
     }
 
     /// Number of segments over `[start, end)`.
     fn count(&self, py: Python<'_>, start: i64, end: i64) -> PyResult<Py<PyAny>> {
-        let v = self
-            .engine
-            .reduce(&self.name, start, end, AggFunc::Count)
+        let engine = Arc::clone(&self.engine);
+        let name = self.name.clone();
+        let v = py
+            .detach(move || engine.lens(&name).count(start, end))
             .map_err(exec_err)?;
         Ok(value_to_py(py, v.as_ref()))
+    }
+
+    /// Rolling minimum over `[t + rel_start, t + rel_end)`.
+    fn min_over(&self, rel_start: i64, rel_end: i64) -> PyExpr {
+        PyExpr {
+            inner: self.handle().min_over(rel_start, rel_end),
+        }
+    }
+
+    /// Rolling maximum over `[t + rel_start, t + rel_end)`.
+    fn max_over(&self, rel_start: i64, rel_end: i64) -> PyExpr {
+        PyExpr {
+            inner: self.handle().max_over(rel_start, rel_end),
+        }
+    }
+
+    /// Rolling time-weighted mean over `[t + rel_start, t + rel_end)`.
+    fn avg_over(&self, rel_start: i64, rel_end: i64) -> PyExpr {
+        PyExpr {
+            inner: self.handle().avg_over(rel_start, rel_end),
+        }
+    }
+
+    /// Rolling sum over `[t + rel_start, t + rel_end)`.
+    fn sum_over(&self, rel_start: i64, rel_end: i64) -> PyExpr {
+        PyExpr {
+            inner: self.handle().sum_over(rel_start, rel_end),
+        }
+    }
+
+    /// Rolling count over `[t + rel_start, t + rel_end)`.
+    fn count_over(&self, rel_start: i64, rel_end: i64) -> PyExpr {
+        PyExpr {
+            inner: self.handle().count_over(rel_start, rel_end),
+        }
     }
 
     /// Layer history, optionally filtered to layers overlapping `range`.
     #[pyo3(signature = (range = None))]
     fn history(&self, py: Python<'_>, range: Option<(i64, i64)>) -> PyResult<Py<PyAny>> {
-        let layers = self.engine.history(&self.name, range).map_err(exec_err)?;
+        let engine = Arc::clone(&self.engine);
+        let name = self.name.clone();
+        let layers = py
+            .detach(move || engine.lens(&name).history(range))
+            .map_err(exec_err)?;
         layers_to_py(py, layers)
     }
 
     /// Set the time-to-live of this lens.
     fn set_ttl(&self, secs: i64) -> PyResult<()> {
-        self.engine.set_ttl(&self.name, secs).map_err(exec_err)
+        self.handle().set_ttl(secs).map_err(exec_err)?;
+        Ok(())
     }
 
     /// Remove the time-to-live of this lens.
     fn unset_ttl(&self) -> PyResult<()> {
-        self.engine.unset_ttl(&self.name).map_err(exec_err)
+        self.handle().unset_ttl().map_err(exec_err)?;
+        Ok(())
     }
 
     /// Set the compaction threshold override of this lens.
     fn set_compact(&self, threshold: usize) -> PyResult<()> {
-        self.engine
-            .set_compact(&self.name, threshold)
-            .map_err(exec_err)
+        self.handle().set_compact(threshold).map_err(exec_err)?;
+        Ok(())
     }
 
     /// Remove the compaction threshold override of this lens.
     fn unset_compact(&self) -> PyResult<()> {
-        self.engine.unset_compact(&self.name).map_err(exec_err)
+        self.handle().unset_compact().map_err(exec_err)?;
+        Ok(())
     }
 
     /// Drop this lens.
     fn drop(&self) -> PyResult<()> {
-        self.engine.drop_lens(&self.name).map_err(exec_err)
+        self.handle().drop().map_err(exec_err)
+    }
+}
+
+impl PyLens {
+    /// A borrowed handle to this lens on its engine.
+    fn handle(&self) -> libtau::Lens<'_> {
+        self.engine.lens(&self.name)
     }
 }
 
 impl_expr_ops!(PyLens);
-
-// ---------------------------------------------------------------------------
-// LayerInfo
-// ---------------------------------------------------------------------------
 
 /// Metadata about one layer.
 #[pyclass(name = "LayerInfo", frozen, get_all)]
@@ -557,10 +627,6 @@ impl PyLayerInfo {
         )
     }
 }
-
-// ---------------------------------------------------------------------------
-// Transaction
-// ---------------------------------------------------------------------------
 
 /// Context manager that commits on success and rolls back on an exception.
 #[pyclass(name = "Transaction")]
@@ -588,10 +654,6 @@ impl PyTransaction {
         Ok(false)
     }
 }
-
-// ---------------------------------------------------------------------------
-// Tau
-// ---------------------------------------------------------------------------
 
 /// In-memory, WAL-backed or disk-backed Tau engine.
 #[pyclass(name = "Tau")]
@@ -622,13 +684,6 @@ impl PyTau {
         })
     }
 
-    /// Alias of [`PyTau::open_wal`], kept for earlier examples.
-    #[staticmethod]
-    #[pyo3(signature = (path))]
-    fn with_wal(path: PathBuf) -> PyResult<Self> {
-        Self::open_wal(path, libtau::COMPACT_THRESHOLD)
-    }
-
     /// Disk-backed engine. Databases persist under `dir`.
     #[staticmethod]
     #[pyo3(signature = (dir, compact_threshold = libtau::COMPACT_THRESHOLD, wal_fsync_each = true, wal_max_bytes = None))]
@@ -643,13 +698,6 @@ impl PyTau {
         Ok(Self {
             inner: Arc::new(inner),
         })
-    }
-
-    /// Alias of [`PyTau::open_disk`], kept for earlier examples.
-    #[staticmethod]
-    #[pyo3(signature = (dir))]
-    fn with_disk_backend(dir: PathBuf) -> PyResult<Self> {
-        Self::open_disk(dir, libtau::COMPACT_THRESHOLD, true, None)
     }
 
     const fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
@@ -772,171 +820,6 @@ impl PyTau {
         Ok(self.lens(name))
     }
 
-    /// Drop a lens.
-    fn drop_lens(&self, name: &str) -> PyResult<()> {
-        self.inner.drop_lens(name).map_err(exec_err)
-    }
-
-    /// Set a time-to-live in seconds.
-    fn set_ttl(&self, name: &str, secs: i64) -> PyResult<()> {
-        self.inner.set_ttl(name, secs).map_err(exec_err)
-    }
-
-    /// Remove a time-to-live.
-    fn unset_ttl(&self, name: &str) -> PyResult<()> {
-        self.inner.unset_ttl(name).map_err(exec_err)
-    }
-
-    /// Set a compaction threshold override.
-    fn set_compact(&self, name: &str, threshold: usize) -> PyResult<()> {
-        self.inner.set_compact(name, threshold).map_err(exec_err)
-    }
-
-    /// Remove a compaction threshold override.
-    fn unset_compact(&self, name: &str) -> PyResult<()> {
-        self.inner.unset_compact(name).map_err(exec_err)
-    }
-
-    /// Append one interval to a lens.
-    fn append(&self, lens: &str, start: i64, end: i64, value: &Bound<'_, PyAny>) -> PyResult<()> {
-        let v = py_to_value(value)?;
-        self.inner.append(lens, start, end, v).map_err(exec_err)
-    }
-
-    /// Append several non-overlapping intervals as one layer.
-    fn append_batch(&self, lens: &str, taus: Vec<TauRow<'_>>) -> PyResult<()> {
-        let mut converted = Vec::with_capacity(taus.len());
-        for (s, e, v) in taus {
-            converted.push((s, e, py_to_value(&v)?));
-        }
-        self.inner.append_batch(lens, converted).map_err(exec_err)
-    }
-
-    /// Append N-dimensional orthotopes as one layer.
-    fn append_nd(&self, lens: &str, taus: Vec<NdRow<'_>>) -> PyResult<()> {
-        let mut converted = Vec::with_capacity(taus.len());
-        for (coords, v) in taus {
-            converted.push((coords, py_to_value(&v)?));
-        }
-        self.inner.append_nd(lens, converted).map_err(exec_err)
-    }
-
-    /// Bulk-load a CSV file into a lens.
-    fn copy_csv(&self, lens: &str, path: PathBuf) -> PyResult<()> {
-        self.inner.copy_csv(lens, path).map_err(exec_err)
-    }
-
-    /// Point lookup at valid time `t`.
-    fn at(&self, py: Python<'_>, lens: &str, t: i64) -> PyResult<Py<PyAny>> {
-        let v = self.inner.at(lens, t).map_err(exec_err)?;
-        Ok(value_to_py(py, v.as_ref()))
-    }
-
-    /// Point lookup as of transaction time `as_of`.
-    fn at_as_of(&self, py: Python<'_>, lens: &str, t: i64, as_of: i64) -> PyResult<Py<PyAny>> {
-        let v = self.inner.at_as_of(lens, t, as_of).map_err(exec_err)?;
-        Ok(value_to_py(py, v.as_ref()))
-    }
-
-    /// Point lookup pinned to one layer id.
-    fn at_layer(&self, py: Python<'_>, lens: &str, t: i64, layer_id: u64) -> PyResult<Py<PyAny>> {
-        let v = self.inner.at_layer(lens, t, layer_id).map_err(exec_err)?;
-        Ok(value_to_py(py, v.as_ref()))
-    }
-
-    /// N-dimensional point lookup.
-    #[pyo3(signature = (lens, coords, as_of = None))]
-    #[expect(
-        clippy::needless_pass_by_value,
-        reason = "PyO3 extracts these owned containers from Python objects"
-    )]
-    fn at_nd(
-        &self,
-        py: Python<'_>,
-        lens: &str,
-        coords: Vec<i64>,
-        as_of: Option<i64>,
-    ) -> PyResult<Py<PyAny>> {
-        let v = self.inner.at_nd(lens, &coords, as_of).map_err(exec_err)?;
-        Ok(value_to_py(py, v.as_ref()))
-    }
-
-    /// Range scan over `[start, end)`.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the signature mirrors the documented Python API"
-    )]
-    #[pyo3(signature = (lens, start, end, *, r#where = None, limit = None, offset = None))]
-    fn range(
-        &self,
-        py: Python<'_>,
-        lens: &str,
-        start: i64,
-        end: i64,
-        r#where: Option<&Bound<'_, PyAny>>,
-        limit: Option<usize>,
-        offset: Option<usize>,
-    ) -> PyResult<Py<PyAny>> {
-        let filter = r#where.map(to_expr).transpose()?;
-        let mut query = self.inner.range(lens, start, end);
-        if let Some(f) = filter {
-            query = query.filter(f);
-        }
-        if let Some(n) = limit {
-            query = query.limit(n);
-        }
-        if let Some(n) = offset {
-            query = query.offset(n);
-        }
-        segments_to_py(py, query.collect().map_err(exec_err)?)
-    }
-
-    /// N-dimensional range scan with the remaining axes fixed.
-    #[expect(
-        clippy::needless_pass_by_value,
-        reason = "PyO3 extracts these owned containers from Python objects"
-    )]
-    fn range_nd(
-        &self,
-        py: Python<'_>,
-        lens: &str,
-        start: i64,
-        end: i64,
-        fixed: Vec<i64>,
-    ) -> PyResult<Py<PyAny>> {
-        let segs = self
-            .inner
-            .range_nd(lens, start, end, &fixed)
-            .map_err(exec_err)?;
-        segments_to_py(py, segs)
-    }
-
-    /// Aggregate over `[start, end)`.
-    fn reduce(
-        &self,
-        py: Python<'_>,
-        lens: &str,
-        start: i64,
-        end: i64,
-        func: &str,
-    ) -> PyResult<Py<PyAny>> {
-        let agg = parse_agg(func)?;
-        let v = self.inner.reduce(lens, start, end, agg).map_err(exec_err)?;
-        Ok(value_to_py(py, v.as_ref()))
-    }
-
-    /// Layer history, optionally filtered to layers overlapping `range`.
-    #[pyo3(signature = (lens, range = None))]
-    fn history(
-        &self,
-        py: Python<'_>,
-        lens: &str,
-        range: Option<(i64, i64)>,
-    ) -> PyResult<Py<PyAny>> {
-        let layers = self.inner.history(lens, range).map_err(exec_err)?;
-        layers_to_py(py, layers)
-    }
-
     /// Back up a database to a WAL file at `path`.
     fn backup(&self, db_name: &str, path: PathBuf) -> PyResult<()> {
         self.inner.backup(db_name, path).map_err(exec_err)
@@ -1009,62 +892,6 @@ impl PyTau {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Module functions
-// ---------------------------------------------------------------------------
-
-/// Reference another lens by name inside an expression.
-#[pyfunction]
-fn lens(name: &str) -> PyExpr {
-    PyExpr {
-        inner: libtau::lens(name),
-    }
-}
-
-/// Wrap a constant value as an expression.
-#[pyfunction]
-fn lit(value: &Bound<'_, PyAny>) -> PyResult<PyExpr> {
-    Ok(PyExpr {
-        inner: libtau::lit(py_to_value(value)?),
-    })
-}
-
-fn agg_expr(func: AggFunc, lens: &str, rel_start: i64, rel_end: i64) -> PyExpr {
-    PyExpr {
-        inner: libtau::agg(func, lens, rel_start, rel_end),
-    }
-}
-
-/// Rolling minimum of `lens` over `[t + rel_start, t + rel_end)`.
-#[pyfunction]
-fn min(lens: &str, rel_start: i64, rel_end: i64) -> PyExpr {
-    agg_expr(AggFunc::Min, lens, rel_start, rel_end)
-}
-
-/// Rolling maximum of `lens` over `[t + rel_start, t + rel_end)`.
-#[pyfunction]
-fn max(lens: &str, rel_start: i64, rel_end: i64) -> PyExpr {
-    agg_expr(AggFunc::Max, lens, rel_start, rel_end)
-}
-
-/// Rolling time-weighted mean of `lens` over `[t + rel_start, t + rel_end)`.
-#[pyfunction]
-fn avg(lens: &str, rel_start: i64, rel_end: i64) -> PyExpr {
-    agg_expr(AggFunc::Avg, lens, rel_start, rel_end)
-}
-
-/// Rolling sum of `lens` over `[t + rel_start, t + rel_end)`.
-#[pyfunction]
-fn sum(lens: &str, rel_start: i64, rel_end: i64) -> PyExpr {
-    agg_expr(AggFunc::Sum, lens, rel_start, rel_end)
-}
-
-/// Rolling count of `lens` over `[t + rel_start, t + rel_end)`.
-#[pyfunction]
-fn count(lens: &str, rel_start: i64, rel_end: i64) -> PyExpr {
-    agg_expr(AggFunc::Count, lens, rel_start, rel_end)
-}
-
 #[pymodule]
 fn tau(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyTau>()?;
@@ -1073,12 +900,5 @@ fn tau(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyLayerInfo>()?;
     m.add_class::<PyTransaction>()?;
     m.add("TauError", m.py().get_type::<TauError>())?;
-    m.add_function(wrap_pyfunction!(lens, m)?)?;
-    m.add_function(wrap_pyfunction!(lit, m)?)?;
-    m.add_function(wrap_pyfunction!(min, m)?)?;
-    m.add_function(wrap_pyfunction!(max, m)?)?;
-    m.add_function(wrap_pyfunction!(avg, m)?)?;
-    m.add_function(wrap_pyfunction!(sum, m)?)?;
-    m.add_function(wrap_pyfunction!(count, m)?)?;
     Ok(())
 }
