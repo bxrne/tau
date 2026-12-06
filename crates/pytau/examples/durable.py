@@ -2,8 +2,8 @@
 
 Two durability modes:
 
-- `with_wal`: one `default` database in memory, made durable by one WAL file.
-- `with_disk_backend`: a directory of per-database manifests, run files, and
+- `open_wal`: one `default` database in memory, made durable by one WAL file.
+- `open_disk`: a directory of per-database manifests, run files, and
   write-ahead logs.
 
 Run from crates/pytau after `uv sync`:
@@ -38,29 +38,31 @@ WAL.unlink(missing_ok=True)
 kernel = tau.Tau.open_disk(str(DATA))
 kernel.create_database("readings")
 kernel.use_database("readings")
-kernel.create_lens("temp", "float")
-for start, end, temp in readings():
-    kernel.append("temp", start, end, temp)
+temp = kernel.create_lens("temp", "float")
+for start, end, value in readings():
+    temp.append(start, end, value)
 
-del kernel  # process exit: drop the kernel and close its files
+del temp, kernel  # drop every handle, then the kernel closes its files
 
 kernel = tau.Tau.open_disk(str(DATA))  # re-open the manifest
 kernel.create_database("readings")  # re-open the manifest
 kernel.use_database("readings")
-print("disk  AT 90s after restart:", kernel.at("temp", 90))
-print("disk  RANGE 300-600:", kernel.range("temp", 300, 600))
+temp = kernel.lens("temp")
+print("disk  AT 90s after restart:", temp.at(90))
+print("disk  RANGE 300-600:", temp.range(300, 600))
 print("disk  files:", sorted(p.name for p in DATA.iterdir()))
-del kernel
+del temp, kernel
 
 # WAL kernel: a single `default` database, durable through one log file.
 # Smaller footprint than the disk backend; good for one lens set.
 kernel = tau.Tau.open_wal(str(WAL))
-kernel.create_lens("temp", "float")
-for start, end, temp in readings():
-    kernel.append("temp", start, end, temp)
+temp = kernel.create_lens("temp", "float")
+for start, end, value in readings():
+    temp.append(start, end, value)
 
-del kernel
+del temp, kernel
 
 kernel = tau.Tau.open_wal(str(WAL))  # replays the log on open
-print("wal   AT 90s after replay:", kernel.at("temp", 90))
+temp = kernel.lens("temp")
+print("wal   AT 90s after replay:", temp.at(90))
 print("wal   bytes:", WAL.stat().st_size)

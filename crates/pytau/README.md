@@ -16,7 +16,7 @@ print(temp[0:3600])                   # [(0, 3600, 18.5)]
 fahrenheit = engine.derive("fahrenheit", temp * 1.8 + 32.0)
 print(fahrenheit.at(1800))            # 65.3
 
-engine.range("temp", 0, 7200, where=temp > 18.0, limit=10)
+temp.range(0, 7200, where=temp > 18.0, limit=10)
 ```
 
 Operations are direct API calls, not SQL strings. Statement errors raise
