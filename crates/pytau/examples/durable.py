@@ -35,7 +35,7 @@ WAL.unlink(missing_ok=True)
 # Disk backend: each database gets <dir>/<name>.manifest, <name>.run.<id>,
 # and <name>.wal. `CREATE DATABASE` on an existing manifest re-opens it, so a
 # restart keeps both the schema and the appended layers.
-kernel = tau.Tau.with_disk_backend(str(DATA))
+kernel = tau.Tau.open_disk(str(DATA))
 kernel.create_database("readings")
 kernel.use_database("readings")
 kernel.create_lens("temp", "float")
@@ -44,7 +44,7 @@ for start, end, temp in readings():
 
 del kernel  # process exit: drop the kernel and close its files
 
-kernel = tau.Tau.with_disk_backend(str(DATA))  # re-open the manifest
+kernel = tau.Tau.open_disk(str(DATA))  # re-open the manifest
 kernel.create_database("readings")  # re-open the manifest
 kernel.use_database("readings")
 print("disk  AT 90s after restart:", kernel.at("temp", 90))
@@ -54,13 +54,13 @@ del kernel
 
 # WAL kernel: a single `default` database, durable through one log file.
 # Smaller footprint than the disk backend; good for one lens set.
-kernel = tau.Tau.with_wal(str(WAL))
+kernel = tau.Tau.open_wal(str(WAL))
 kernel.create_lens("temp", "float")
 for start, end, temp in readings():
     kernel.append("temp", start, end, temp)
 
 del kernel
 
-kernel = tau.Tau.with_wal(str(WAL))  # replays the log on open
+kernel = tau.Tau.open_wal(str(WAL))  # replays the log on open
 print("wal   AT 90s after replay:", kernel.at("temp", 90))
 print("wal   bytes:", WAL.stat().st_size)
