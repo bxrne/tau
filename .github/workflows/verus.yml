@@ -1,0 +1,29 @@
+name: Verus
+
+on:
+  pull_request:
+    paths:
+      - "crates/libtau/src/verus.rs"
+      - "crates/libtau/Cargo.toml"
+      - ".github/workflows/verus.yml"
+  push:
+    branches: [master]
+    paths:
+      - "crates/libtau/src/verus.rs"
+      - "crates/libtau/Cargo.toml"
+      - ".github/workflows/verus.yml"
+
+env:
+  VERUS_VERSION: 0.2026.11.29.f823b28
+
+jobs:
+  prove:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Verus
+        run: |
+          curl -sSfL -o verus.zip "https://github.com/verus-lang/verus/releases/download/release/${VERUS_VERSION}/verus-${VERUS_VERSION}-x86-linux.zip"
+          unzip -q verus.zip
+      - name: Prove invariants
+        run: verus-x86-linux/verus --crate-type=lib crates/libtau/src/verus.rs

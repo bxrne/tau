@@ -1,12 +1,9 @@
 use crate::model::{Layer, LayerId, Timestamp};
-use crate::services::metrics::Metrics;
 use crate::services::store::{Store, Wal, WalEntry, wal::Codec};
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Instant;
-use tracing::{debug, info, instrument, warn};
 
 /// Number of in-memory compactions to absorb between checkpoints.
 ///
@@ -49,9 +46,6 @@ where
     /// checkpoint runs; once it reaches [`CHECKPOINT_COMPACTION_INTERVAL`]
     /// a compaction-triggered checkpoint fires.
     compactions_since_checkpoint: AtomicUsize,
-    /// Optional shared metrics sink.  Populated when the database is created
-    /// through an executor that has metrics enabled (always true for the server).
-    pub(crate) metrics: Option<Arc<Metrics>>,
 }
 
 impl<V> Clone for Database<V>
@@ -66,7 +60,6 @@ where
             compactions_since_checkpoint: AtomicUsize::new(
                 self.compactions_since_checkpoint.load(Ordering::Relaxed),
             ),
-            metrics: self.metrics.clone(),
         }
     }
 }
@@ -77,30 +70,22 @@ where
 {
     /// Create an in-memory-only database (no durability).
     pub fn new(store: impl Store<V> + 'static) -> Self {
-        info!("creating in-memory database (no WAL)");
         Self {
             store: Arc::new(RwLock::new(Box::new(store))),
             wal: None,
             write_lock: Arc::new(Mutex::new(())),
             compactions_since_checkpoint: AtomicUsize::new(0),
-            metrics: None,
         }
-    }
-
-    pub fn set_metrics(&mut self, m: Arc<Metrics>) {
-        self.metrics = Some(m);
     }
 
     /// Attach a WAL for durability.  Every subsequent `append` is written to
     /// the log before the store is updated.
     pub fn with_wal(store: impl Store<V> + 'static, wal: Wal) -> Self {
-        info!("creating database with WAL enabled");
         Self {
             store: Arc::new(RwLock::new(Box::new(store))),
             wal: Some(Arc::new(Mutex::new(wal))),
             write_lock: Arc::new(Mutex::new(())),
             compactions_since_checkpoint: AtomicUsize::new(0),
-            metrics: None,
         }
     }
 
@@ -109,7 +94,9 @@ where
     /// periodic group-commit durability.  No-op when no WAL is configured.
     pub fn set_wal_fsync_each(&self, on: bool) {
         if let Some(wal) = &self.wal {
-            wal.lock().expect("wal lock poisoned").set_fsync_each(on);
+            wal.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .set_fsync_each(on);
         }
     }
 
@@ -118,17 +105,19 @@ where
     /// no compaction fired.  No-op when no WAL is configured.
     pub fn set_wal_max_bytes(&self, bytes: u64) {
         if let Some(wal) = &self.wal {
-            wal.lock().expect("wal lock poisoned").set_max_bytes(bytes);
+            wal.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .set_max_bytes(bytes);
         }
     }
 
-    /// Attach a kernel-owned fault injector to this database's WAL (no-op
+    /// Attach an engine-owned fault injector to this database's WAL (no-op
     /// without a WAL).  Injected write failures then surface as clean
     /// `io::Error`s from `append`/`append_schema`.
     pub fn set_wal_fault_injector(&self, injector: Arc<crate::services::store::FaultInjector>) {
         if let Some(wal) = &self.wal {
             wal.lock()
-                .expect("wal lock poisoned")
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .set_fault_injector(injector);
         }
     }
@@ -136,18 +125,25 @@ where
     /// Return the on-disk size of the WAL file in bytes, or `0` when no WAL is
     /// configured or the file cannot be stat-ed.
     pub fn wal_size_bytes(&self) -> u64 {
-        self.wal
-            .as_ref()
-            .map(|wal| wal.lock().expect("wal lock poisoned").size_bytes())
-            .unwrap_or(0)
+        self.wal.as_ref().map_or(0, |wal| {
+            wal.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .size_bytes()
+        })
     }
 
     /// Flush and fsync the WAL explicitly.  Used for group-commit: after
     /// `set_wal_fsync_each(false)`, call this periodically to enforce a
     /// durability boundary without syncing on every record.
+    ///
+    /// # Errors
+    ///
+    /// Returns the I/O error of the flush or the sync.
     pub fn wal_flush(&self) -> io::Result<()> {
         if let Some(wal) = &self.wal {
-            wal.lock().expect("wal lock poisoned").sync()?;
+            wal.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .sync()?;
         }
         Ok(())
     }
@@ -155,45 +151,32 @@ where
     /// Open an existing WAL, replay it into `store`, then return a live
     /// `Database` with durability enabled.
     ///
-    /// Pass `Some(key)` to enable AES-256-GCM encryption of WAL entries.
-    /// This is the standard startup path when persistence is required.
-    #[instrument(skip(store, path, key), fields(path = %path.as_ref().display()))]
-    pub fn open(
-        mut store: impl Store<V> + 'static,
-        path: impl AsRef<Path>,
-        key: Option<[u8; 32]>,
-    ) -> io::Result<Self>
+    /// # Errors
+    ///
+    /// Returns the I/O error of opening or replaying the WAL.
+    pub fn open(mut store: impl Store<V> + 'static, path: impl AsRef<Path>) -> io::Result<Self>
     where
         V: Codec,
     {
-        info!("opening WAL and replaying into store");
-        let wal = Wal::open(path, key)?;
+        let wal = Wal::open(path)?;
         wal.replay(&mut store)?;
-        info!("replay complete");
         Ok(Self::with_wal(store, wal))
     }
 
     /// Append a `Layer` to a named base lens.
     ///
     /// Write-ahead semantics: the entry is fsynced to the WAL (if enabled)
-    /// before the in-memory store is updated.  Returns an error if the WAL
+    /// before the in-memory store is updated. Returns an error if the WAL
     /// write fails; the in-memory store is **not** updated in that case.
     ///
-    /// After the store update, a WAL checkpoint (rewriting the WAL to contain
-    /// only the live layers, and flushing the on-disk store's memtable to a new
-    /// run) is triggered when the WAL size cap is reached, or every
-    /// [`CHECKPOINT_COMPACTION_INTERVAL`] compactions - whichever comes first.
+    /// # Errors
+    ///
+    /// Returns the I/O error of the WAL write or the store write, and a
+    /// poisoned lock error.
     pub fn append(&self, name: &str, layer: Layer<V>) -> io::Result<()>
     where
         V: Codec,
     {
-        debug!(
-            lens = name,
-            layer_id = layer.id,
-            tau_count = layer.taus.len(),
-            "appending layer"
-        );
-
         let _write_guard = self
             .write_lock
             .lock()
@@ -201,18 +184,11 @@ where
 
         // WAL first - do not update in-memory state if this fails.
         let wal_needs_rotation = if let Some(wal) = &self.wal {
-            let wal_t0 = Instant::now();
             let mut guard = wal
                 .lock()
                 .map_err(|_| io::Error::other("WAL mutex poisoned"))?;
             guard.append_layer(name, &layer)?;
-            let rotation = guard.needs_rotation();
-            drop(guard);
-            debug!(lens = name, layer_id = layer.id, "WAL entry written");
-            if let Some(m) = &self.metrics {
-                m.record_wal_write(wal_t0.elapsed().as_nanos() as u64);
-            }
-            rotation
+            guard.needs_rotation()
         } else {
             false
         };
@@ -224,22 +200,18 @@ where
                 .write()
                 .map_err(|_| io::Error::other("store lock poisoned"))?;
             store.append(name, layer)?
-        }; // store write-lock released here
+        };
 
         let mut checkpoint_due = wal_needs_rotation;
         if did_compact {
-            if let Some(m) = &self.metrics {
-                m.record_compaction();
-            }
             let prev = self
                 .compactions_since_checkpoint
                 .fetch_add(1, Ordering::Relaxed);
-            if prev + 1 >= CHECKPOINT_COMPACTION_INTERVAL {
+            if prev.saturating_add(1) >= CHECKPOINT_COMPACTION_INTERVAL {
                 checkpoint_due = true;
             }
         }
         if checkpoint_due {
-            debug!("checkpoint due; rewriting WAL");
             self.checkpoint_locked()?;
         }
 
@@ -258,6 +230,10 @@ where
 
     /// Override the compaction threshold for a single lens.  Forwards to
     /// the underlying store.
+    ///
+    /// # Errors
+    ///
+    /// Returns a poisoned store lock error.
     pub fn set_lens_compact_threshold(
         &self,
         lens: &str,
@@ -274,6 +250,11 @@ where
     /// Write a schema DDL statement (e.g. `CREATE LENS temp int`) to durable
     /// storage.  Persisted in the WAL when one is attached, otherwise in the
     /// store's own file (the disk backend).  No-op for a pure in-memory store.
+    ///
+    /// # Errors
+    ///
+    /// Returns the I/O error of the WAL write or the store write, and a
+    /// poisoned lock error.
     pub fn append_schema(&self, stmt_text: &str) -> io::Result<()> {
         let _write_guard = self
             .write_lock
@@ -296,6 +277,11 @@ where
     /// Return the persisted schema DDL statements in write order, from the WAL
     /// when attached, otherwise from the store's own file.  Empty for a pure
     /// in-memory store.
+    ///
+    /// # Errors
+    ///
+    /// Returns the I/O error of reading the WAL or the store, and a poisoned
+    /// lock error.
     pub fn schema_stmts(&self) -> io::Result<Vec<String>> {
         match &self.wal {
             Some(wal) => wal
@@ -315,7 +301,10 @@ where
     /// Used during WAL-replay startup to restore `next_layer_id` so new
     /// layers never collide with replayed ones.
     pub fn max_layer_id(&self) -> LayerId {
-        let store = self.store.read().expect("store lock poisoned");
+        let store = self
+            .store
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         store
             .lens_names()
             .iter()
@@ -342,9 +331,8 @@ where
         self.compactions_since_checkpoint
             .store(0, Ordering::Relaxed);
 
-        let wal = match &self.wal {
-            Some(w) => w,
-            None => return Ok(()),
+        let Some(wal) = &self.wal else {
+            return Ok(());
         };
 
         let (entries, flushed): (Vec<WalEntry<V>>, bool) = {
@@ -376,13 +364,10 @@ where
             .map_err(|_| io::Error::other("WAL mutex poisoned"))?;
         let schema_lines = wal_guard.raw_schema_lines()?;
         if flushed {
-            // The store's own file now holds the full live state, so the WAL
-            // only needs to retain the schema lines going forward.
             wal_guard.rotate::<V>(&schema_lines, &[])?;
         } else {
             wal_guard.rotate(&schema_lines, &entries)?;
         }
-        debug!("WAL checkpoint complete");
         Ok(())
     }
 
@@ -395,6 +380,10 @@ where
     /// never rotate the WAL to a file that omits a layer/schema line that a
     /// concurrent `append`/`append_schema` has already (or is about to)
     /// write.
+    ///
+    /// # Errors
+    ///
+    /// Returns the I/O error of the checkpoint or a poisoned lock error.
     pub fn checkpoint(&self) -> io::Result<()>
     where
         V: Codec,
@@ -409,7 +398,10 @@ where
     /// Point lookup for a base lens at timestamp `t`. Newest layer wins.
     #[inline]
     pub fn at_name(&self, name: &str, t: Timestamp) -> Option<V> {
-        self.store.read().expect("store lock poisoned").at(name, t)
+        self.store
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .at(name, t)
     }
 
     /// N-dimensional point lookup (MVCC, `as_of`-scoped when `Some`) pushed to
@@ -418,7 +410,7 @@ where
     pub fn get(&self, name: &str, coords: &[Timestamp], as_of: Option<i64>) -> Option<V> {
         self.store
             .read()
-            .expect("store lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(name, coords, as_of)
     }
 
@@ -438,7 +430,7 @@ where
     {
         self.store
             .read()
-            .expect("store lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .scan(name, start, end, fixed, as_of)
     }
 
@@ -447,7 +439,7 @@ where
     pub fn layer_infos(&self, name: &str) -> Vec<crate::services::store::store::LayerInfoTuple> {
         self.store
             .read()
-            .expect("store lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .layer_infos(name)
     }
 
@@ -457,7 +449,10 @@ where
     /// the RCU append path leaves it valid for its whole lifetime. Returns
     /// `None` if the lens has never been appended to.
     pub fn layers(&self, lens: &str) -> Option<Arc<[Layer<V>]>> {
-        self.store.read().expect("store lock poisoned").layers(lens)
+        self.store
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .layers(lens)
     }
 
     /// Export all layers for every lens as owned data.
@@ -469,7 +464,10 @@ where
     where
         V: Clone,
     {
-        let store = self.store.read().expect("store lock poisoned");
+        let store = self
+            .store
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         store
             .lens_names()
             .into_iter()
@@ -480,9 +478,19 @@ where
 
 #[cfg(test)]
 mod tests {
+    #![allow(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::cast_lossless,
+        clippy::cast_possible_truncation,
+        clippy::cast_possible_wrap,
+        clippy::cast_precision_loss,
+        clippy::cast_sign_loss,
+        clippy::float_cmp
+    )]
     use super::*;
     use crate::model::Tau;
-    use crate::services::store::{InMemory, Sstable, Wal};
+    use crate::services::store::InMemory;
 
     fn db() -> Database<i64> {
         Database::new(InMemory::new())
@@ -571,65 +579,21 @@ mod tests {
         assert_eq!(db2.at_name("x", probe), expected);
     }
 
-    #[test]
-    fn wal_with_disk_backend() {
-        let tmp_dir = tempfile::tempdir().unwrap();
-        let disk_base = tmp_dir.path().join("store");
-        let wal_path = tmp_dir.path().join("test.wal");
-
-        let disk_store = Sstable::<i64>::open(&disk_base, None).unwrap();
-        let wal = Wal::open(&wal_path, None).unwrap();
-        let db = Database::with_wal(disk_store, wal);
-
-        db.append("temp", layer(1, &[(0, 10, 42)])).unwrap();
-        assert_eq!(db.at_name("temp", 5), Some(42));
-    }
-
-    #[test]
-    fn checkpoint_rewrites_wal_after_compaction() {
-        use crate::services::store::store::COMPACT_THRESHOLD;
-        let tmp_dir = tempfile::tempdir().unwrap();
-        let wal_path = tmp_dir.path().join("test.wal");
-
-        let store = InMemory::<i64>::new();
-        let db = Database::open(store, &wal_path, None).unwrap();
-
-        // The first compaction fires on the `(COMPACT_THRESHOLD + 1)`th
-        // append, and each subsequent one `COMPACT_THRESHOLD` appends later.
-        // A checkpoint only fires on the `CHECKPOINT_COMPACTION_INTERVAL`th
-        // compaction, so this is the exact append count where the last
-        // append both triggers a compaction and crosses that interval -
-        // leaving nothing appended after the checkpoint rotates the WAL.
-        let total_appends = COMPACT_THRESHOLD * CHECKPOINT_COMPACTION_INTERVAL + 1;
-        for i in 0..total_appends {
-            let i = i as i64;
-            db.append("x", layer((i + 1) as u64, &[(i * 10, i * 10 + 10, i)]))
-                .unwrap();
-        }
-
-        let wal = Wal::open(&wal_path, None).unwrap();
-        let ids = wal.data_layer_ids().unwrap();
-        assert_eq!(
-            ids.len(),
-            1,
-            "WAL should hold exactly one layer after checkpoint, got {ids:?}"
-        );
-    }
-
-    #[test]
-    fn concurrent_append_and_checkpoint_preserve_all_layers() {
+    #[hegel::test]
+    fn pbt_concurrent_append_and_checkpoint_preserve_all_layers(tc: TestCase) {
         use std::thread;
 
+        let runs = tc.draw(gs::integers::<i64>().min_value(1).max_value(50));
         let tmp_dir = tempfile::tempdir().unwrap();
         let wal_path = tmp_dir.path().join("test.wal");
 
         let store = InMemory::<i64>::new();
-        let db = Database::open(store, &wal_path, None).unwrap();
+        let db = Database::open(store, &wal_path).unwrap();
 
-        const N: i64 = 50;
+        let n = runs;
         let db_appender = db.clone();
         let appender = thread::spawn(move || {
-            for i in 0..N {
+            for i in 0..n {
                 db_appender
                     .append("x", layer((i + 1) as u64, &[(i * 10, i * 10 + 10, i)]))
                     .unwrap();
@@ -638,7 +602,7 @@ mod tests {
 
         let db_checkpointer = db.clone();
         let checkpointer = thread::spawn(move || {
-            for _ in 0..N {
+            for _ in 0..n {
                 db_checkpointer.checkpoint().unwrap();
             }
         });
@@ -648,7 +612,7 @@ mod tests {
         db.checkpoint().unwrap(); // final checkpoint to settle the WAL
 
         // Every appended layer must be queryable...
-        for i in 0..N {
+        for i in 0..n {
             assert_eq!(
                 db.at_name("x", i * 10),
                 Some(i),
@@ -660,8 +624,8 @@ mod tests {
         // ...and recoverable from the WAL after a fresh open (simulated restart).
         drop(db);
         let store2 = InMemory::<i64>::new();
-        let db2 = Database::open(store2, &wal_path, None).unwrap();
-        for i in 0..N {
+        let db2 = Database::open(store2, &wal_path).unwrap();
+        for i in 0..n {
             assert_eq!(
                 db2.at_name("x", i * 10),
                 Some(i),

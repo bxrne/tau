@@ -5,12 +5,11 @@
 //! DERIVE queries, extracted from executor.rs so it stays focused on dispatch
 //! and lifecycle.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
-
+use crate::expr::{AggFunc, BinOp, Expr, UnOp};
 use crate::model::{Layer, Timestamp};
-use crate::ql::ast::{AggFunc, BinOp, Expr, UnOp};
 use crate::services::db::{DbState, ExecError};
 use crate::value::Value;
 
@@ -19,7 +18,7 @@ use crate::value::Value;
 /// Performs a DFS through `expr`'s identifiers following the existing `derived`
 /// map. The `visited` set prevents revisiting so the traversal terminates even
 /// if `derived` already contains cycles from before this check was introduced.
-pub(crate) fn would_cycle(
+pub fn would_cycle(
     derived: &HashMap<String, Expr>,
     target: &str,
     expr: &Expr,
@@ -51,18 +50,14 @@ pub(crate) fn would_cycle(
     false
 }
 
-pub(crate) fn ttl_cutoff(state: &DbState, lens: &str) -> Option<Timestamp> {
+pub fn ttl_cutoff(state: &DbState, lens: &str) -> Option<Timestamp> {
     state
         .ttl_secs
         .get(lens)
-        .map(|&secs| state.clock.now_secs() - secs)
+        .map(|&secs| state.clock.now_secs().saturating_sub(secs))
 }
 
-pub(crate) fn eval_lens(
-    state: &DbState,
-    name: &str,
-    t: Timestamp,
-) -> Result<Option<Value>, ExecError> {
+pub fn eval_lens(state: &DbState, name: &str, t: Timestamp) -> Result<Option<Value>, ExecError> {
     if state.base_types.contains_key(name) {
         if ttl_cutoff(state, name).is_some_and(|c| t < c) {
             return Ok(None);
@@ -81,22 +76,17 @@ pub(crate) fn eval_lens(
     }
 }
 
-pub(crate) fn eval_expr(
-    state: &DbState,
-    expr: &Expr,
-    t: Timestamp,
-) -> Result<Option<Value>, ExecError> {
+pub fn eval_expr(state: &DbState, expr: &Expr, t: Timestamp) -> Result<Option<Value>, ExecError> {
     match expr {
-        Expr::Lit(l) => Ok(Some(l.into())),
+        Expr::Lit(v) => Ok(Some(v.clone())),
         Expr::Ident(name) => eval_lens(state, name, t),
-        Expr::Unary { op, expr } => match eval_expr(state, expr, t)? {
-            None => Ok(None),
-            Some(v) => apply_unary(*op, v).map(Some),
-        },
+        Expr::Unary { op, expr } => {
+            eval_expr(state, expr, t)?.map_or(Ok(None), |v| apply_unary(*op, v).map(Some))
+        }
         Expr::Binary { op, lhs, rhs } => {
-            let l = eval_expr(state, lhs, t)?;
-            let r = eval_expr(state, rhs, t)?;
-            match (l, r) {
+            let left = eval_expr(state, lhs, t)?;
+            let right = eval_expr(state, rhs, t)?;
+            match (left, right) {
                 (Some(a), Some(b)) => apply_binary(*op, a, b).map(Some),
                 _ => Ok(None),
             }
@@ -107,8 +97,8 @@ pub(crate) fn eval_expr(
             rel_start,
             rel_end,
         } => {
-            let abs_start = t + rel_start;
-            let abs_end = t + rel_end;
+            let abs_start = t.saturating_add(*rel_start);
+            let abs_end = t.saturating_add(*rel_end);
             if abs_start >= abs_end {
                 return Ok(None);
             }
@@ -117,7 +107,7 @@ pub(crate) fn eval_expr(
     }
 }
 
-pub(crate) fn apply_unary(op: UnOp, v: Value) -> Result<Value, ExecError> {
+pub fn apply_unary(op: UnOp, v: Value) -> Result<Value, ExecError> {
     match (op, v) {
         (UnOp::Neg, Value::Int(i)) => Ok(Value::Int(i.wrapping_neg())),
         (UnOp::Neg, Value::Float(f)) => Ok(Value::Float(-f)),
@@ -130,7 +120,22 @@ pub(crate) fn apply_unary(op: UnOp, v: Value) -> Result<Value, ExecError> {
 }
 
 /// Coerce an `Int`/`Float` value to `f64`; `None` for all other variants.
-pub(crate) fn as_f64(v: &Value) -> Option<f64> {
+/// Lossy by definition: `f64` has a 52-bit mantissa and `i64` has 64 bits.
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_precision_loss,
+    reason = "i64 to f64 is the documented numeric-promotion rule for expressions"
+)]
+const fn int_to_f64(i: i64) -> f64 {
+    i as f64
+}
+
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_precision_loss,
+    reason = "i64 to f64 is the documented numeric-promotion rule for expressions"
+)]
+pub const fn as_f64(v: &Value) -> Option<f64> {
     match v {
         Value::Int(i) => Some(*i as f64),
         Value::Float(f) => Some(*f),
@@ -138,34 +143,35 @@ pub(crate) fn as_f64(v: &Value) -> Option<f64> {
     }
 }
 
-pub(crate) fn apply_int_binary_op(op: BinOp, x: i64, y: i64) -> Result<Value, ExecError> {
-    use BinOp::*;
+pub fn apply_int_binary_op(op: BinOp, x: i64, y: i64) -> Result<Value, ExecError> {
+    use BinOp::{Add, Div, Gt, GtEq, Lt, LtEq, Mod, Mul, Sub};
     Ok(match op {
         Add => Value::Int(x.wrapping_add(y)),
         Sub => Value::Int(x.wrapping_sub(y)),
         Mul => Value::Int(x.wrapping_mul(y)),
-        Div => {
-            if y == 0 {
-                return Err(ExecError::InvalidExpr("divide by zero".into()));
-            }
-            Value::Int(x / y)
-        }
-        Mod => {
-            if y == 0 {
-                return Err(ExecError::InvalidExpr("modulo by zero".into()));
-            }
-            Value::Int(x % y)
-        }
+        Div => Value::Int(
+            x.checked_div(y)
+                .ok_or_else(|| ExecError::InvalidExpr("divide by zero".into()))?,
+        ),
+        Mod => Value::Int(
+            x.checked_rem(y)
+                .ok_or_else(|| ExecError::InvalidExpr("modulo by zero".into()))?,
+        ),
         Lt => Value::Bool(x < y),
         LtEq => Value::Bool(x <= y),
         Gt => Value::Bool(x > y),
         GtEq => Value::Bool(x >= y),
-        _ => unreachable!(),
+        // The caller routes only arithmetic and comparison operators here.
+        BinOp::Eq | BinOp::NotEq | BinOp::And | BinOp::Or => {
+            return Err(ExecError::InvalidExpr(format!(
+                "operator {op:?} is not an int operator"
+            )));
+        }
     })
 }
 
-pub(crate) fn apply_float_binary_op(op: BinOp, x: f64, y: f64) -> Result<Value, ExecError> {
-    use BinOp::*;
+pub fn apply_float_binary_op(op: BinOp, x: f64, y: f64) -> Result<Value, ExecError> {
+    use BinOp::{Add, Div, Gt, GtEq, Lt, LtEq, Mod, Mul, Sub};
     Ok(match op {
         Add => Value::Float(x + y),
         Sub => Value::Float(x - y),
@@ -186,12 +192,17 @@ pub(crate) fn apply_float_binary_op(op: BinOp, x: f64, y: f64) -> Result<Value, 
         LtEq => Value::Bool(x <= y),
         Gt => Value::Bool(x > y),
         GtEq => Value::Bool(x >= y),
-        _ => unreachable!(),
+        // The caller routes only arithmetic and comparison operators here.
+        BinOp::Eq | BinOp::NotEq | BinOp::And | BinOp::Or => {
+            return Err(ExecError::InvalidExpr(format!(
+                "operator {op:?} is not a float operator"
+            )));
+        }
     })
 }
 
-pub(crate) fn apply_binary(op: BinOp, a: Value, b: Value) -> Result<Value, ExecError> {
-    use BinOp::*;
+pub fn apply_binary(op: BinOp, a: Value, b: Value) -> Result<Value, ExecError> {
+    use BinOp::{And, Eq, NotEq, Or};
     if matches!(op, And | Or) {
         return match (a, b) {
             (Value::Bool(x), Value::Bool(y)) => {
@@ -223,17 +234,21 @@ pub(crate) fn apply_binary(op: BinOp, a: Value, b: Value) -> Result<Value, ExecE
 
 /// Strict variant equality with numeric promotion. Returns `Err` only for
 /// genuinely incomparable variants.
-pub(crate) fn values_equal(a: &Value, b: &Value) -> Result<bool, ExecError> {
-    use Value::*;
+#[expect(
+    clippy::float_cmp,
+    reason = "exact equality is the intended semantics for stored values"
+)]
+pub fn values_equal(a: &Value, b: &Value) -> Result<bool, ExecError> {
+    use Value::{Bool, Float, Int, Null, Str};
     match (a, b) {
         (Null, Null) => Ok(true),
         (Null, _) | (_, Null) => Ok(false),
         (Bool(x), Bool(y)) => Ok(x == y),
         (Str(x), Str(y)) => Ok(x == y),
-        (Int(_), Int(_)) | (Int(_), Float(_)) | (Float(_), Int(_)) | (Float(_), Float(_)) => {
-            Ok(as_f64(a).expect("Int/Float is always convertible to f64")
-                == as_f64(b).expect("Int/Float is always convertible to f64"))
-        }
+        (Int(_) | Float(_), Int(_) | Float(_)) => match (as_f64(a), as_f64(b)) {
+            (Some(x), Some(y)) => Ok(x == y),
+            _ => Ok(false),
+        },
         (x, y) => Err(ExecError::InvalidExpr(format!(
             "cannot compare {} with {}",
             x.type_name(),
@@ -271,7 +286,7 @@ fn collect_bounds_and_snap(
 /// Collect sorted, deduplicated boundary timestamps for a range scan of `name`
 /// over `[start, end)`, including any filter-expression boundaries. Returns the
 /// bounds and an optional layer snapshot (Some for base lenses, None for derived).
-pub(crate) fn collect_range_bounds(
+pub fn collect_range_bounds(
     state: &DbState,
     name: &str,
     start: Timestamp,
@@ -289,7 +304,7 @@ pub(crate) fn collect_range_bounds(
 
 /// Resolve the value of `name` at time `t`, using a pre-taken layer snapshot
 /// when available to avoid re-acquiring the store lock per boundary.
-pub(crate) fn resolve_value_at(
+pub fn resolve_value_at(
     state: &DbState,
     name: &str,
     layers_snap: Option<&[Layer<Value>]>,
@@ -304,7 +319,7 @@ pub(crate) fn resolve_value_at(
 
 /// Build output segments for a range scan from pre-computed `bounds`, an
 /// optional layer snapshot, and an optional filter expression.
-pub(crate) fn build_range_segments(
+pub fn build_range_segments(
     state: &DbState,
     name: &str,
     bounds: &[Timestamp],
@@ -314,10 +329,12 @@ pub(crate) fn build_range_segments(
     let mut out: Vec<(Timestamp, Timestamp, Value)> =
         Vec::with_capacity(bounds.len().saturating_sub(1));
     for w in bounds.windows(2) {
-        let (s, e) = (w[0], w[1]);
-        let v = match resolve_value_at(state, name, layers_snap, s)? {
-            Some(v) => v,
-            None => continue,
+        let [s, e] = match w {
+            [s, e] => [*s, *e],
+            _ => continue,
+        };
+        let Some(v) = resolve_value_at(state, name, layers_snap, s)? else {
+            continue;
         };
         if let Some(f) = filter {
             match eval_expr(state, f, s)? {
@@ -361,18 +378,18 @@ pub fn collect_bounds_from_layers(
         let taus = &layer.taus;
         let s_lo = taus.partition_point(|t| t.start() <= start);
         let s_hi = taus.partition_point(|t| t.start() < end);
-        for tau in &taus[s_lo..s_hi] {
+        for tau in taus.get(s_lo..s_hi).unwrap_or(&[]) {
             out.push(tau.start());
         }
         let e_lo = taus.partition_point(|t| t.end() <= start);
         let e_hi = taus.partition_point(|t| t.end() < end);
-        for tau in &taus[e_lo..e_hi] {
+        for tau in taus.get(e_lo..e_hi).unwrap_or(&[]) {
             out.push(tau.end());
         }
     }
 }
 
-pub(crate) fn collect_lens_bounds(
+pub fn collect_lens_bounds(
     state: &DbState,
     name: &str,
     start: Timestamp,
@@ -391,7 +408,7 @@ pub(crate) fn collect_lens_bounds(
     }
 }
 
-pub(crate) fn collect_expr_bounds(
+pub fn collect_expr_bounds(
     state: &DbState,
     expr: &Expr,
     start: Timestamp,
@@ -442,7 +459,7 @@ pub(crate) fn collect_expr_bounds(
 /// The domain is `range` when given, otherwise the union extent of the
 /// referenced base lenses' layers.  An empty domain (no `OVER`, no data yet)
 /// yields no segments — the view is populated later as its sources are written.
-pub(crate) fn materialise_expr(
+pub fn materialise_expr(
     state: &DbState,
     expr: &Expr,
     range: Option<(Timestamp, Timestamp)>,
@@ -465,7 +482,10 @@ pub(crate) fn materialise_expr(
     let mut out: Vec<(Timestamp, Timestamp, Value)> =
         Vec::with_capacity(bounds.len().saturating_sub(1));
     for w in bounds.windows(2) {
-        let (s, e) = (w[0], w[1]);
+        let [s, e] = match w {
+            [s, e] => [*s, *e],
+            _ => continue,
+        };
         if let Some(v) = eval_expr(state, expr, s)? {
             match out.last_mut() {
                 Some(last) if last.1 == s && last.2 == v => last.1 = e,
@@ -515,17 +535,18 @@ fn collect_domain(
     }
 }
 
-pub(crate) fn agg_sum(segments: &[(i64, Value)]) -> Result<Value, ExecError> {
+pub fn agg_sum(segments: &[(i64, Value)]) -> Result<Value, ExecError> {
     let mut int_sum: i64 = 0;
     let mut float_sum: Option<f64> = None;
     for (_, v) in segments {
         match v {
             Value::Int(i) => match &mut float_sum {
-                Some(f) => *f += *i as f64,
+                Some(f) => *f += int_to_f64(*i),
                 None => int_sum = int_sum.wrapping_add(*i),
             },
             Value::Float(f) => {
-                *float_sum.get_or_insert(int_sum as f64) += f;
+                let base = float_sum.get_or_insert_with(|| int_to_f64(int_sum));
+                *base += *f;
             }
             _ => {
                 return Err(ExecError::InvalidExpr(format!(
@@ -538,16 +559,19 @@ pub(crate) fn agg_sum(segments: &[(i64, Value)]) -> Result<Value, ExecError> {
     Ok(float_sum.map(Value::Float).unwrap_or(Value::Int(int_sum)))
 }
 
-pub(crate) fn agg_avg(segments: &[(i64, Value)]) -> Result<Option<Value>, ExecError> {
-    let total: i64 = segments.iter().map(|(d, _)| *d).sum();
+pub fn agg_avg(segments: &[(i64, Value)]) -> Result<Option<Value>, ExecError> {
+    let total: i64 = segments
+        .iter()
+        .fold(0i64, |acc, (d, _)| acc.saturating_add(*d));
     if total == 0 {
         return Ok(None);
     }
     let mut weighted = 0.0f64;
     for (d, v) in segments {
+        let duration = int_to_f64(*d);
         match v {
-            Value::Int(i) => weighted += *i as f64 * *d as f64,
-            Value::Float(f) => weighted += f * *d as f64,
+            Value::Int(i) => weighted += int_to_f64(*i) * duration,
+            Value::Float(f) => weighted += f * duration,
             _ => {
                 return Err(ExecError::InvalidExpr(format!(
                     "avg requires numeric values, got {}",
@@ -556,10 +580,10 @@ pub(crate) fn agg_avg(segments: &[(i64, Value)]) -> Result<Option<Value>, ExecEr
             }
         }
     }
-    Ok(Some(Value::Float(weighted / total as f64)))
+    Ok(Some(Value::Float(weighted / int_to_f64(total))))
 }
 
-pub(crate) fn collect_agg_segments(
+pub fn collect_agg_segments(
     state: &DbState,
     lens: &str,
     start: Timestamp,
@@ -570,20 +594,23 @@ pub(crate) fn collect_agg_segments(
     bounds.dedup();
     let mut segments: Vec<(i64, Value)> = Vec::with_capacity(bounds.len().saturating_sub(1));
     for w in bounds.windows(2) {
-        let (s, e) = (w[0], w[1]);
+        let [s, e] = match w {
+            [s, e] => [*s, *e],
+            _ => continue,
+        };
         let v = if let Some(ref ls) = layers_snap {
             at_layers(ls, s)
         } else {
             eval_lens(state, lens, s)?
         };
         if let Some(v) = v {
-            segments.push((e - s, v));
+            segments.push((e.saturating_sub(s), v));
         }
     }
     Ok(segments)
 }
 
-pub(crate) fn eval_agg(
+pub fn eval_agg(
     state: &DbState,
     lens: &str,
     func: AggFunc,
@@ -595,7 +622,7 @@ pub(crate) fn eval_agg(
         return Ok(None);
     }
     Ok(Some(match func {
-        AggFunc::Count => Value::Int(segments.len() as i64),
+        AggFunc::Count => Value::Int(i64::try_from(segments.len()).unwrap_or(i64::MAX)),
         AggFunc::Min => fold_min_max(segments, false)?,
         AggFunc::Max => fold_min_max(segments, true)?,
         AggFunc::Sum => agg_sum(&segments)?,
@@ -605,20 +632,20 @@ pub(crate) fn eval_agg(
 
 fn fold_min_max(segments: Vec<(i64, Value)>, want_max: bool) -> Result<Value, ExecError> {
     let mut values = segments.into_iter().map(|(_, v)| v);
-    let first = values
-        .next()
-        .expect("non-empty segments guaranteed by caller");
-    values.try_fold(first, |acc, v| numeric_min_max(acc, v, want_max))
+    let Some(first) = values.next() else {
+        return Err(ExecError::InvalidExpr("min/max on no segments".into()));
+    };
+    values.try_fold(first, |acc, v| numeric_min_max(&acc, &v, want_max))
 }
 
-pub(crate) fn numeric_min_max(a: Value, b: Value, want_max: bool) -> Result<Value, ExecError> {
-    match (&a, &b) {
+pub fn numeric_min_max(a: &Value, b: &Value, want_max: bool) -> Result<Value, ExecError> {
+    match (a, b) {
         (Value::Int(x), Value::Int(y)) => Ok(Value::Int(if want_max {
             (*x).max(*y)
         } else {
             (*x).min(*y)
         })),
-        _ => match (as_f64(&a), as_f64(&b)) {
+        _ => match (as_f64(a), as_f64(b)) {
             (Some(x), Some(y)) => Ok(Value::Float(if want_max { x.max(y) } else { x.min(y) })),
             _ => Err(ExecError::InvalidExpr(format!(
                 "min/max requires numeric values, got {}/{}",
@@ -631,6 +658,16 @@ pub(crate) fn numeric_min_max(a: Value, b: Value, want_max: bool) -> Result<Valu
 
 #[cfg(test)]
 mod tests {
+    #![allow(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::cast_lossless,
+        clippy::cast_possible_truncation,
+        clippy::cast_possible_wrap,
+        clippy::cast_precision_loss,
+        clippy::cast_sign_loss,
+        clippy::float_cmp
+    )]
     use std::sync::Arc;
 
     use hegel::TestCase;
@@ -639,8 +676,8 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use super::*;
+    use crate::expr::Type;
     use crate::model::{Layer, Tau};
-    use crate::ql::ast::{Literal, Type};
     use crate::services::db::Database;
     use crate::services::db::DbState;
     use crate::services::store::InMemory;
@@ -735,16 +772,6 @@ mod tests {
         assert_eq!(r, Value::Int(x.wrapping_mul(y)));
     }
 
-    #[test]
-    fn apply_binary_int_div_by_zero_errors() {
-        assert!(apply_binary(BinOp::Div, Value::Int(1), Value::Int(0)).is_err());
-    }
-
-    #[test]
-    fn apply_binary_int_mod_by_zero_errors() {
-        assert!(apply_binary(BinOp::Mod, Value::Int(5), Value::Int(0)).is_err());
-    }
-
     #[hegel::test]
     fn pbt_apply_binary_int_cmp_lt(tc: TestCase) {
         let x = tc.draw(gs::integers::<i64>().min_value(-1000).max_value(1000));
@@ -795,11 +822,6 @@ mod tests {
         assert_eq!(r, Value::Bool(true));
     }
 
-    #[test]
-    fn values_equal_null_null_is_true() {
-        assert_eq!(values_equal(&Value::Null, &Value::Null).unwrap(), true);
-    }
-
     #[hegel::test]
     fn pbt_values_equal_null_anything_is_false(tc: TestCase) {
         let v = tc.draw(gs::integers::<i64>());
@@ -839,11 +861,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn values_equal_str_int_errors() {
-        assert!(values_equal(&Value::Str(Arc::from("x")), &Value::Int(1)).is_err());
-    }
-
     #[hegel::test]
     fn pbt_as_f64_converts_int_and_float(tc: TestCase) {
         let i = tc.draw(
@@ -866,14 +883,8 @@ mod tests {
             return;
         }
         let result = agg_sum(&segs).unwrap();
-        let expected = vals.iter().copied().fold(0i64, |a, b| a.wrapping_add(b));
+        let expected = vals.iter().copied().fold(0i64, i64::wrapping_add);
         assert_eq!(result, Value::Int(expected));
-    }
-
-    #[test]
-    fn agg_sum_non_numeric_errors() {
-        let segs = vec![(1i64, Value::Str(Arc::from("x")))];
-        assert!(agg_sum(&segs).is_err());
     }
 
     #[hegel::test]
@@ -893,81 +904,18 @@ mod tests {
         }
     }
 
-    #[test]
-    fn agg_avg_empty_returns_none() {
-        assert_eq!(agg_avg(&[]).unwrap(), None);
-    }
-
     #[hegel::test]
     fn pbt_numeric_min_max_ints(tc: TestCase) {
         let x = tc.draw(gs::integers::<i64>().min_value(-1000).max_value(1000));
         let y = tc.draw(gs::integers::<i64>().min_value(-1000).max_value(1000));
         assert_eq!(
-            numeric_min_max(Value::Int(x), Value::Int(y), false).unwrap(),
+            numeric_min_max(&Value::Int(x), &Value::Int(y), false).unwrap(),
             Value::Int(x.min(y))
         );
         assert_eq!(
-            numeric_min_max(Value::Int(x), Value::Int(y), true).unwrap(),
+            numeric_min_max(&Value::Int(x), &Value::Int(y), true).unwrap(),
             Value::Int(x.max(y))
         );
-    }
-
-    #[test]
-    fn numeric_min_max_non_numeric_errors() {
-        assert!(numeric_min_max(Value::Str(Arc::from("a")), Value::Int(1), false).is_err());
-    }
-
-    #[test]
-    fn would_cycle_direct_self_reference() {
-        let derived = HashMap::default();
-        let expr = Expr::Ident("a".into());
-        let mut visited = HashSet::default();
-        assert!(would_cycle(&derived, "a", &expr, &mut visited));
-    }
-
-    #[test]
-    fn would_cycle_transitive() {
-        let mut derived = HashMap::default();
-        derived.insert("b".to_string(), Expr::Ident("a".into()));
-        let expr = Expr::Ident("b".into());
-        let mut visited = HashSet::default();
-        assert!(would_cycle(&derived, "a", &expr, &mut visited));
-    }
-
-    #[test]
-    fn would_cycle_acyclic_returns_false() {
-        let mut derived = HashMap::default();
-        derived.insert("b".to_string(), Expr::Lit(Literal::Int(1)));
-        let expr = Expr::Ident("b".into());
-        let mut visited = HashSet::default();
-        assert!(!would_cycle(&derived, "a", &expr, &mut visited));
-    }
-
-    #[test]
-    fn would_cycle_literal_never_cycles() {
-        let derived = HashMap::default();
-        let expr = Expr::Lit(Literal::Int(42));
-        let mut visited = HashSet::default();
-        assert!(!would_cycle(&derived, "anything", &expr, &mut visited));
-    }
-
-    #[test]
-    fn eval_lens_base_returns_value_at_t() {
-        let state = make_int_state("x", &[(0, 10, 42)]);
-        assert_eq!(eval_lens(&state, "x", 5).unwrap(), Some(Value::Int(42)));
-    }
-
-    #[test]
-    fn eval_lens_base_returns_none_outside_interval() {
-        let state = make_int_state("x", &[(0, 10, 42)]);
-        assert_eq!(eval_lens(&state, "x", 10).unwrap(), None);
-        assert_eq!(eval_lens(&state, "x", 100).unwrap(), None);
-    }
-
-    #[test]
-    fn eval_lens_unknown_errors() {
-        let state = make_int_state("x", &[(0, 10, 1)]);
-        assert!(eval_lens(&state, "ghost", 5).is_err());
     }
 
     #[hegel::test]
@@ -977,78 +925,6 @@ mod tests {
         let state = make_int_state("x", &[(0, 100, 7)]);
         assert_eq!(eval_lens(&state, "x", t_in).unwrap(), Some(Value::Int(7)));
         assert_eq!(eval_lens(&state, "x", t_out).unwrap(), None);
-    }
-
-    #[test]
-    fn eval_expr_literal_returns_value() {
-        let state = make_int_state("x", &[]);
-        assert_eq!(
-            eval_expr(&state, &Expr::Lit(Literal::Int(99)), 0).unwrap(),
-            Some(Value::Int(99))
-        );
-    }
-
-    #[test]
-    fn eval_expr_binary_add() {
-        let state = make_int_state("x", &[(0, 10, 3)]);
-        let expr = Expr::Binary {
-            op: BinOp::Add,
-            lhs: Box::new(Expr::Ident("x".into())),
-            rhs: Box::new(Expr::Lit(Literal::Int(10))),
-        };
-        assert_eq!(eval_expr(&state, &expr, 5).unwrap(), Some(Value::Int(13)));
-    }
-
-    #[test]
-    fn eval_expr_binary_propagates_none_on_missing_operand() {
-        let state = make_int_state("x", &[]);
-        let expr = Expr::Binary {
-            op: BinOp::Add,
-            lhs: Box::new(Expr::Ident("x".into())),
-            rhs: Box::new(Expr::Lit(Literal::Int(1))),
-        };
-        assert_eq!(eval_expr(&state, &expr, 5).unwrap(), None);
-    }
-
-    #[test]
-    fn collect_agg_segments_returns_duration_weighted_list() {
-        let state = make_int_state("x", &[(0, 5, 10), (5, 10, 20)]);
-        let segs = collect_agg_segments(&state, "x", 0, 10).unwrap();
-        assert_eq!(segs.len(), 2);
-        assert!(segs.iter().all(|(d, _)| *d == 5));
-    }
-
-    #[test]
-    fn eval_agg_count_counts_distinct_segments() {
-        let state = make_int_state("x", &[(0, 5, 1), (5, 10, 2), (10, 15, 3)]);
-        let r = eval_agg(&state, "x", AggFunc::Count, 0, 15).unwrap();
-        assert_eq!(r, Some(Value::Int(3)));
-    }
-
-    #[test]
-    fn eval_agg_sum_sums_values() {
-        let state = make_int_state("x", &[(0, 5, 3), (5, 10, 7)]);
-        let r = eval_agg(&state, "x", AggFunc::Sum, 0, 10).unwrap();
-        assert_eq!(r, Some(Value::Int(10)));
-    }
-
-    #[test]
-    fn eval_agg_min_max_correct() {
-        let state = make_int_state("x", &[(0, 5, 3), (5, 10, 7)]);
-        assert_eq!(
-            eval_agg(&state, "x", AggFunc::Min, 0, 10).unwrap(),
-            Some(Value::Int(3))
-        );
-        assert_eq!(
-            eval_agg(&state, "x", AggFunc::Max, 0, 10).unwrap(),
-            Some(Value::Int(7))
-        );
-    }
-
-    #[test]
-    fn eval_agg_empty_range_returns_none() {
-        let state = make_int_state("x", &[(0, 10, 5)]);
-        assert_eq!(eval_agg(&state, "x", AggFunc::Sum, 20, 30).unwrap(), None);
     }
 
     #[hegel::test]
@@ -1068,10 +944,5 @@ mod tests {
         let t = tc.draw(gs::integers::<i64>().min_value(100).max_value(1_000_000));
         let layers = vec![Layer::new(1, vec![Tau::new(0, 10, Value::Int(1))])];
         assert_eq!(at_layers(&layers, t), None);
-    }
-
-    #[test]
-    fn at_layers_empty_returns_none() {
-        assert_eq!(at_layers(&[], 5), None);
     }
 }

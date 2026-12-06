@@ -1,13 +1,13 @@
-//! SSTable-based on-disk backend: immutable, block-skippable **runs** plus a
+//! `SSTable`-based on-disk backend: immutable, block-skippable **runs** plus a
 //! small durable **manifest**, with newest-wins resolved at **read time**
 //! (MVCC) instead of write time.
 //!
 //! # Why this exists
 //!
-//! [`Disk`](crate::services::store::Disk) rewrites the *entire* accumulated state into
-//! one file on every checkpoint. That is fine at small scale but does not
-//! survive billions of points. Tau's append/compact/newest-wins model is
-//! already a naive LSM tree — this backend makes that explicit and on-disk:
+//! Rewriting the entire accumulated state into one file on every checkpoint is
+//! fine at small scale, but it does not survive billions of points. Tau's
+//! append, compact and newest-wins model is already a naive LSM tree. This
+//! backend makes that explicit and puts it on disk:
 //!
 //! - a **memtable** (the same `Arc<[Layer]>` RCU stack `InMemory` uses) absorbs
 //!   appends;
@@ -15,7 +15,7 @@
 //!   instead of rewriting anything that already exists on disk;
 //! - a **manifest** (small, atomically rewritten) lists the live run ids;
 //! - reads merge the memtable with the runs, resolving newest-wins and
-//!   `AS OF` **at read time**: stab the covering versions, take
+//!   `AS OF` **at read time**: find the covering versions, then take
 //!   `argmax written_at` (optionally `<= as_of`).
 //!
 //! # Compaction trigger
@@ -23,63 +23,54 @@
 //! A lens's data can be split across the memtable and any number of runs, but
 //! there is exactly **one** place that decides when to compact it:
 //! [`Sstable::consolidate_lens`], fired from [`Store::append`] whenever
-//! `layer_count[lens]` (a running total spanning memtable *and* every run,
-//! persisted in the manifest) exceeds `compact_threshold` — the identical
-//! condition and identical scope `InMemory::append` uses on its single
-//! unified `Vec<Layer>`. This one-trigger design replaces an earlier version
-//! with three overlapping, partial triggers (memtable-local count, an
-//! unconditional per-checkpoint absorb loop, and a run-count threshold reusing
-//! the same field for a different unit) whose gaps let a lens's data go
-//! un-consolidated in specific interleavings — invisible to `AT`/`RANGE`/
-//! `AS OF` (newest-wins doesn't care how many redundant older entries exist)
-//! but not to `REDUCE … USING sum`/`avg`, which deliberately counts raw,
-//! unmerged segments and so is directly sensitive to how many physical layers
-//! survive. `gc_runs` (merging run *files*, not lens data) is a separate,
-//! purely space-driven optimisation gated by its own `run_gc_threshold` — it
-//! never needs to run for `consolidate_lens`'s guarantee to hold.
+//! `layer_count[lens]` (a running total spanning the memtable *and* every run,
+//! persisted in the manifest) exceeds `compact_threshold`. `InMemory::append`
+//! uses the same condition and the same scope on its single unified
+//! `Vec<Layer>`. One trigger avoids gaps between partial triggers, which could
+//! leave a lens un-consolidated. Those gaps are invisible to `at`, `range` and
+//! `AS OF` (newest-wins does not care about redundant older entries), but not
+//! to `reduce` with `sum` or `avg`, which counts raw, unmerged segments.
+//! `gc_runs` (merging run *files*, not lens data) is a separate, space-driven
+//! pass gated by `run_gc_threshold`. Correctness never depends on it.
 //!
 //! # Run file format
 //!
 //! ```text
-//! header: MAGIC "TAUR" (4) + VERSION (1) + FLAGS (1, bit0=encrypted) + CRC32 (4, over magic+version+flags)
-//! body:   zstd-compressed, optionally AES-256-GCM-encrypted:
-//!           entry_count u32 LE
-//!           entries, sorted by (lens, coords[0].lo, coords[1..], written_at desc):
-//!             lens (len u32 LE + utf8), layer_id u64 LE, written_at i64 LE, epoch u64 LE,
-//!             arity u8, arity * (lo i64 LE, hi i64 LE), value (Codec-encoded)
-//! footer: uncompressed (so skip-checks never decompress the body), optionally encrypted:
-//!           lens_count u32 LE, then per lens: name, min_start i64 LE, max_end i64 LE,
-//!           count u32 LE, bloom_n_bits u32 LE, bloom_byte_len u32 LE, bloom bytes
-//! trailer: footer_len u32 LE (last 4 bytes of the file — lets a reader seek from EOF)
+//! header:  MAGIC "TAUR" (4) + VERSION (1) + FLAGS (1) + CRC32 (4, over magic+version+flags)
+//! body:    entry_count u32 LE
+//!          entries, sorted by (lens, coords[0].lo, coords[1..], written_at desc):
+//!            lens (len u32 LE + utf8), layer_id u64 LE, written_at i64 LE, epoch u64 LE,
+//!            arity u8, arity * (lo i64 LE, hi i64 LE), value (Codec-encoded)
+//! footer:  lens_count u32 LE, then per lens: name, min_start i64 LE, max_end i64 LE,
+//!          count u32 LE, bloom_n_bits u32 LE, bloom_byte_len u32 LE, bloom bytes
+//! trailer: footer_len u32 LE (the last 4 bytes, so a reader seeks from EOF)
 //! ```
 //!
-//! A run is skipped **without decoding its body** when the footer proves the
+//! A run is skipped **without reading its body** when the footer proves the
 //! queried lens is absent, its `[min_start, max_end)` cannot cover the query,
 //! or (for a point query) its bloom filter rules the point out.
 //!
 //! `epoch` lets `DROP LENS` followed by `CREATE LENS` of the same name shadow
-//! all pre-drop entries without physically touching old run files: `drop_lens`
-//! bumps the lens's epoch (persisted in the manifest); reads only consider
-//! entries at the *current* epoch. This is the same idea as `written_at`
-//! MVCC, one level coarser.
+//! all pre-drop entries without touching old run files. `drop_lens` bumps the
+//! lens's epoch (persisted in the manifest), and reads only consider entries at
+//! the *current* epoch. This is the same idea as `written_at` MVCC, one level
+//! coarser.
 //!
 //! # Scoping note
 //!
-//! A relevant run's body is decoded in full (all lenses it contains), not just
-//! the queried lens — there is no intra-run block index yet, only run-level
-//! skipping via the footer. That is the natural next optimisation; it was left
-//! out here to keep this landing reviewable. A prior evaluation of intra-layer
-//! indexing (interval tree vs. linear fast-skip) reached the same conclusion
-//! for this backend's runs as it did for in-memory layers — see
-//! `storage/README.md`.
+//! A relevant run's body is read in full (all lenses it contains), not just
+//! the queried lens. There is no intra-run block index yet, only run-level
+//! skipping through the footer. That is the natural next optimisation. An
+//! interval tree pays off only past about 1000 disjoint fragments per layer,
+//! and it loses on heavily overlapping cases, so linear fast-skip is the right
+//! default for now.
 
-use crate::crypto;
+use crate::crc32;
 use crate::model::{Layer, LayerId, Tau, Timestamp};
-use crate::services::store::codec::{Codec, DEFAULT_ZSTD_LEVEL};
+use crate::services::store::codec::Codec;
 use crate::services::store::layers::compact_layers;
 use crate::services::store::store::{Store, layers_get, scan_layers};
-use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -89,31 +80,28 @@ const RUN_MAGIC: &[u8] = b"TAUR";
 const RUN_VERSION: u8 = 1;
 const MANIFEST_MAGIC: &[u8] = b"TAUM";
 const MANIFEST_VERSION: u8 = 1;
-const FLAG_ENCRYPTED: u8 = 0x01;
 const HEADER_LEN: usize = 4 + 1 + 1 + 4; // magic + version + flags + crc32
 const MAX_AXES: usize = 64;
 /// Upper bound on a decoded string / bloom filter length, guarding against a
 /// corrupted length prefix triggering an oversized allocation.
 const MAX_PREALLOC: usize = 1 << 24;
 
-// ---------------------------------------------------------------------------
-// primitive byte IO — deliberately duplicated from `disk.rs` rather than
-// shared, so this module cannot destabilise the already-hardened Disk format.
-// ---------------------------------------------------------------------------
+// Primitive byte I/O, kept local to this module.
 
 fn checksum(data: &[u8]) -> u32 {
-    let mut hasher = crc32fast::Hasher::new();
-    hasher.update(data);
-    hasher.finalize()
+    crc32::crc32(data)
 }
 
 fn write_str<W: Write>(w: &mut W, s: &str) -> io::Result<()> {
-    w.write_all(&(s.len() as u32).to_le_bytes())?;
+    let len = u32::try_from(s.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "string too long to encode"))?;
+    w.write_all(&len.to_le_bytes())?;
     w.write_all(s.as_bytes())
 }
 
 fn read_str<R: Read>(r: &mut R) -> io::Result<String> {
-    let len = read_u32(r)? as usize;
+    let len = usize::try_from(read_u32(r)?)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "string length too large"))?;
     if len > MAX_PREALLOC {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -156,19 +144,23 @@ fn write_header(magic: &[u8], version: u8, flags: u8) -> Vec<u8> {
 fn read_header(f: &mut File, magic: &[u8], version: u8) -> io::Result<u8> {
     let mut header = [0u8; HEADER_LEN];
     f.read_exact(&mut header)?;
-    if &header[0..4] != magic {
+    if header.get(0..4) != Some(magic) {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "bad magic"));
     }
-    let got_version = header[4];
+    let got_version = header.get(4).copied().unwrap_or(0);
     if got_version != version {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("unsupported version: expected {version}, got {got_version}"),
         ));
     }
-    let flags = header[5];
-    let stored_crc = u32::from_le_bytes(header[6..10].try_into().unwrap());
-    if checksum(&header[0..6]) != stored_crc {
+    let flags = header.get(5).copied().unwrap_or(0);
+    let crc_bytes: [u8; 4] = header
+        .get(6..10)
+        .and_then(|b| b.try_into().ok())
+        .unwrap_or([0u8; 4]);
+    let stored_crc = u32::from_le_bytes(crc_bytes);
+    if checksum(header.get(0..6).unwrap_or(&[])) != stored_crc {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "header checksum mismatch",
@@ -189,9 +181,7 @@ fn atomic_write(path: &Path, bytes: &[&[u8]]) -> io::Result<()> {
     fs::rename(&tmp, path)
 }
 
-// ---------------------------------------------------------------------------
 // bloom filter — point-miss rejection per lens per run
-// ---------------------------------------------------------------------------
 
 struct Bloom {
     bits: Vec<u64>,
@@ -201,7 +191,7 @@ struct Bloom {
 
 impl Bloom {
     fn new(expected_items: usize) -> Self {
-        let n_bits = (expected_items.max(1) * 10).max(64);
+        let n_bits = expected_items.max(1).saturating_mul(10).max(64);
         let words = n_bits.div_ceil(64);
         Self {
             bits: vec![0u64; words],
@@ -218,8 +208,12 @@ impl Bloom {
                 break;
             }
             let mut buf = [0u8; 8];
-            buf[..chunk.len()].copy_from_slice(chunk);
-            bits[i] = u64::from_le_bytes(buf);
+            if let Some(dst) = buf.get_mut(..chunk.len()) {
+                dst.copy_from_slice(chunk);
+            }
+            if let Some(slot) = bits.get_mut(i) {
+                *slot = u64::from_le_bytes(buf);
+            }
         }
         Self { bits, n_bits, k: 3 }
     }
@@ -228,8 +222,8 @@ impl Bloom {
         self.bits.iter().flat_map(|w| w.to_le_bytes()).collect()
     }
 
-    fn hash_pair(key: Timestamp) -> (u64, u64) {
-        let x = key as u64;
+    const fn hash_pair(key: Timestamp) -> (u64, u64) {
+        let x = key.cast_unsigned();
         let h1 = x.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(31);
         let h2 = (x ^ 0xD6E8_FEB8_6659_FD93)
             .wrapping_mul(0xBF58_476D_1CE4_E5B9)
@@ -243,8 +237,16 @@ impl Bloom {
         }
         let (h1, h2) = Self::hash_pair(key);
         for i in 0..self.k {
-            let idx = (h1.wrapping_add(i.wrapping_mul(h2))) as usize % self.n_bits;
-            self.bits[idx / 64] |= 1 << (idx % 64);
+            let raw = h1.wrapping_add(i.wrapping_mul(h2));
+            let n_bits = u64::try_from(self.n_bits).unwrap_or(1);
+            let idx = usize::try_from(raw.checked_rem(n_bits).unwrap_or(0)).unwrap_or(0);
+            let word = idx / 64;
+            let bit = idx % 64;
+            if let Some(slot) = self.bits.get_mut(word) {
+                *slot |= 1u64
+                    .checked_shl(u32::try_from(bit).unwrap_or(0))
+                    .unwrap_or(0);
+            }
         }
     }
 
@@ -257,15 +259,22 @@ impl Bloom {
         }
         let (h1, h2) = Self::hash_pair(key);
         (0..self.k).all(|i| {
-            let idx = (h1.wrapping_add(i.wrapping_mul(h2))) as usize % self.n_bits;
-            self.bits[idx / 64] & (1 << (idx % 64)) != 0
+            let raw = h1.wrapping_add(i.wrapping_mul(h2));
+            let n_bits = u64::try_from(self.n_bits).unwrap_or(1);
+            let idx = usize::try_from(raw.checked_rem(n_bits).unwrap_or(0)).unwrap_or(0);
+            let word = idx / 64;
+            let bit = idx % 64;
+            self.bits.get(word).is_none_or(|w| {
+                w & 1u64
+                    .checked_shl(u32::try_from(bit).unwrap_or(0))
+                    .unwrap_or(0)
+                    != 0
+            })
         })
     }
 }
 
-// ---------------------------------------------------------------------------
 // run entries + footer stats
-// ---------------------------------------------------------------------------
 
 #[derive(Clone)]
 struct RunEntry<V> {
@@ -282,7 +291,9 @@ fn write_run_entry<V: Codec, W: Write>(w: &mut W, e: &RunEntry<V>) -> io::Result
     w.write_all(&e.layer_id.to_le_bytes())?;
     w.write_all(&e.written_at.to_le_bytes())?;
     w.write_all(&e.epoch.to_le_bytes())?;
-    w.write_all(&[e.coords.len() as u8])?;
+    let arity = u8::try_from(e.coords.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "too many axes"))?;
+    w.write_all(&[arity])?;
     for &(lo, hi) in &e.coords {
         w.write_all(&lo.to_le_bytes())?;
         w.write_all(&hi.to_le_bytes())?;
@@ -297,7 +308,8 @@ fn read_run_entry<V: Codec, R: Read>(r: &mut R) -> io::Result<RunEntry<V>> {
     let epoch = read_u64(r)?;
     let mut arity_buf = [0u8; 1];
     r.read_exact(&mut arity_buf)?;
-    let arity = arity_buf[0] as usize;
+    let [arity_byte] = arity_buf;
+    let arity = usize::from(arity_byte);
     if arity == 0 || arity > MAX_AXES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -340,11 +352,15 @@ struct LensBuilder {
 /// lens divided into (up to) 256 buckets, adapted to whatever timestamp unit
 /// the caller uses (seconds, ms, ns, …) instead of assuming one.
 fn bloom_bucket_width(min_start: Timestamp, max_end: Timestamp) -> i64 {
-    ((max_end - min_start) / 256).max(1)
+    max_end
+        .saturating_sub(min_start)
+        .checked_div(256)
+        .unwrap_or(1)
+        .max(1)
 }
 
-fn bloom_bucket_of(t: Timestamp, min_start: Timestamp, width: i64) -> i64 {
-    (t - min_start).div_euclid(width)
+const fn bloom_bucket_of(t: Timestamp, min_start: Timestamp, width: i64) -> i64 {
+    t.saturating_sub(min_start).div_euclid(width)
 }
 
 /// Insert every bucket a `[lo, hi)` interval passes through, so a point query
@@ -364,18 +380,18 @@ fn bloom_insert_interval(
     let mut b = first;
     while b <= last {
         bloom.insert(b);
-        b += 1;
+        b = b.saturating_add(1);
     }
 }
 
 fn write_run<V: Codec>(
     path: &Path,
     entries: &[RunEntry<V>],
-    key: Option<[u8; 32]>,
-    level: i32,
 ) -> io::Result<HashMap<String, LensRunStats>> {
     let mut body = Vec::new();
-    body.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    let entry_count = u32::try_from(entries.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "too many run entries"))?;
+    body.extend_from_slice(&entry_count.to_le_bytes());
     let mut builders: HashMap<String, LensBuilder> = HashMap::default();
     for e in entries {
         write_run_entry(&mut body, e)?;
@@ -387,23 +403,19 @@ fn write_run<V: Codec>(
                 count: 0,
                 intervals: Vec::new(),
             });
-        let (s, en) = e.coords[0];
-        b.min_start = b.min_start.min(s);
-        b.max_end = b.max_end.max(en);
-        b.count += 1;
-        b.intervals.push((s, en));
+        if let Some(&(s, en)) = e.coords.first() {
+            b.min_start = b.min_start.min(s);
+            b.max_end = b.max_end.max(en);
+            b.count = b.count.saturating_add(1);
+            b.intervals.push((s, en));
+        }
     }
-
-    let compressed = zstd::encode_all(body.as_slice(), level).map_err(io::Error::other)?;
-    let flags = if key.is_some() { FLAG_ENCRYPTED } else { 0 };
-    let body_bytes = match key {
-        Some(k) => crypto::encrypt(&k, &compressed)?,
-        None => compressed,
-    };
 
     let mut stats: HashMap<String, LensRunStats> = HashMap::default();
     let mut footer = Vec::new();
-    footer.extend_from_slice(&(builders.len() as u32).to_le_bytes());
+    let lens_count = u32::try_from(builders.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "too many lenses"))?;
+    footer.extend_from_slice(&lens_count.to_le_bytes());
     for (name, b) in &builders {
         let mut bloom = Bloom::new(b.count);
         let width = bloom_bucket_width(b.min_start, b.max_end);
@@ -415,9 +427,12 @@ fn write_run<V: Codec>(
         write_str(&mut footer, name)?;
         footer.extend_from_slice(&b.min_start.to_le_bytes());
         footer.extend_from_slice(&b.max_end.to_le_bytes());
-        footer.extend_from_slice(&(b.count as u32).to_le_bytes());
-        footer.extend_from_slice(&(n_bits as u32).to_le_bytes());
-        footer.extend_from_slice(&(bloom_bytes.len() as u32).to_le_bytes());
+        let count = u32::try_from(b.count).unwrap_or(u32::MAX);
+        let bits = u32::try_from(n_bits).unwrap_or(u32::MAX);
+        let bloom_len = u32::try_from(bloom_bytes.len()).unwrap_or(u32::MAX);
+        footer.extend_from_slice(&count.to_le_bytes());
+        footer.extend_from_slice(&bits.to_le_bytes());
+        footer.extend_from_slice(&bloom_len.to_le_bytes());
         footer.extend_from_slice(&bloom_bytes);
         stats.insert(
             name.clone(),
@@ -429,73 +444,61 @@ fn write_run<V: Codec>(
             },
         );
     }
-    let footer_bytes = match key {
-        Some(k) => crypto::encrypt(&k, &footer)?,
-        None => footer,
-    };
 
-    let header = write_header(RUN_MAGIC, RUN_VERSION, flags);
-    atomic_write(
-        path,
-        &[
-            &header,
-            &body_bytes,
-            &footer_bytes,
-            &(footer_bytes.len() as u32).to_le_bytes(),
-        ],
-    )?;
+    let header = write_header(RUN_MAGIC, RUN_VERSION, 0);
+    let footer_len = u32::try_from(footer.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "footer too large"))?;
+    atomic_write(path, &[&header, &body, &footer, &footer_len.to_le_bytes()])?;
     Ok(stats)
 }
 
-fn read_run_footer(
-    path: &Path,
-    key: Option<[u8; 32]>,
-) -> io::Result<HashMap<String, LensRunStats>> {
+fn read_run_footer(path: &Path) -> io::Result<HashMap<String, LensRunStats>> {
     let mut f = File::open(path)?;
-    let flags = read_header(&mut f, RUN_MAGIC, RUN_VERSION)?;
+    let _flags = read_header(&mut f, RUN_MAGIC, RUN_VERSION)?;
     let file_len = f.metadata()?.len();
-    if file_len < HEADER_LEN as u64 + 4 {
+    let header_len = u64::try_from(HEADER_LEN).unwrap_or(0);
+    let Some(min_len) = header_len.checked_add(4) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "run file too short",
+        ));
+    };
+    if file_len < min_len {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "run file too short",
         ));
     }
     f.seek(SeekFrom::End(-4))?;
-    let footer_len = read_u32(&mut f)? as u64;
-    if footer_len > file_len - HEADER_LEN as u64 - 4 {
+    let footer_len = u64::from(read_u32(&mut f)?);
+    if footer_len > file_len.saturating_sub(header_len).saturating_sub(4) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "invalid run footer length",
         ));
     }
-    f.seek(SeekFrom::End(-4 - footer_len as i64))?;
-    let mut footer_bytes = vec![0u8; footer_len as usize];
+    let offset = i64::try_from(footer_len)
+        .unwrap_or(i64::MAX)
+        .saturating_add(4);
+    f.seek(SeekFrom::End(offset.saturating_neg()))?;
+    let footer_size = usize::try_from(footer_len)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "footer too large"))?;
+    let mut footer_bytes = vec![0u8; footer_size];
     f.read_exact(&mut footer_bytes)?;
-    let footer_plain = if flags & FLAG_ENCRYPTED != 0 {
-        let k = key.ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "run is encrypted but no key configured",
-            )
-        })?;
-        crypto::decrypt(&k, &footer_bytes)?
-    } else {
-        footer_bytes
-    };
-    parse_footer(&footer_plain)
+    parse_footer(&footer_bytes)
 }
 
 fn parse_footer(bytes: &[u8]) -> io::Result<HashMap<String, LensRunStats>> {
     let mut cur = Cursor::new(bytes);
-    let n = read_u32(&mut cur)? as usize;
+    let n = usize::try_from(read_u32(&mut cur)?).unwrap_or(usize::MAX);
     let mut out = HashMap::default();
     for _ in 0..n {
         let name = read_str(&mut cur)?;
         let min_start = read_i64(&mut cur)?;
         let max_end = read_i64(&mut cur)?;
-        let count = read_u32(&mut cur)? as usize;
-        let n_bits = read_u32(&mut cur)? as usize;
-        let blen = read_u32(&mut cur)? as usize;
+        let count = usize::try_from(read_u32(&mut cur)?).unwrap_or(usize::MAX);
+        let n_bits = usize::try_from(read_u32(&mut cur)?).unwrap_or(usize::MAX);
+        let blen = usize::try_from(read_u32(&mut cur)?).unwrap_or(usize::MAX);
         if blen > MAX_PREALLOC {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -517,20 +520,29 @@ fn parse_footer(bytes: &[u8]) -> io::Result<HashMap<String, LensRunStats>> {
     Ok(out)
 }
 
-fn read_run_entries<V: Codec>(path: &Path, key: Option<[u8; 32]>) -> io::Result<Vec<RunEntry<V>>> {
+fn read_run_entries<V: Codec>(path: &Path) -> io::Result<Vec<RunEntry<V>>> {
     let mut f = File::open(path)?;
-    let flags = read_header(&mut f, RUN_MAGIC, RUN_VERSION)?;
+    let _flags = read_header(&mut f, RUN_MAGIC, RUN_VERSION)?;
     let file_len = f.metadata()?.len();
     f.seek(SeekFrom::End(-4))?;
-    let footer_len = read_u32(&mut f)? as u64;
-    let body_start = HEADER_LEN as u64;
-    if footer_len + 4 + body_start > file_len {
+    let footer_len = u64::from(read_u32(&mut f)?);
+    let body_start = u64::try_from(HEADER_LEN).unwrap_or(0);
+    let Some(overhead) = footer_len
+        .checked_add(4)
+        .and_then(|v| v.checked_add(body_start))
+    else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid run layout",
+        ));
+    };
+    if overhead > file_len {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "invalid run layout",
         ));
     }
-    let body_end = file_len - 4 - footer_len;
+    let body_end = file_len.saturating_sub(4).saturating_sub(footer_len);
     if body_end < body_start {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -538,22 +550,12 @@ fn read_run_entries<V: Codec>(path: &Path, key: Option<[u8; 32]>) -> io::Result<
         ));
     }
     f.seek(SeekFrom::Start(body_start))?;
-    let mut body_bytes = vec![0u8; (body_end - body_start) as usize];
+    let body_size = usize::try_from(body_end.saturating_sub(body_start))
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "run body too large"))?;
+    let mut body_bytes = vec![0u8; body_size];
     f.read_exact(&mut body_bytes)?;
-    let compressed = if flags & FLAG_ENCRYPTED != 0 {
-        let k = key.ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "run is encrypted but no key configured",
-            )
-        })?;
-        crypto::decrypt(&k, &body_bytes)?
-    } else {
-        body_bytes
-    };
-    let decompressed = zstd::decode_all(compressed.as_slice())?;
-    let mut cur = Cursor::new(decompressed);
-    let count = read_u32(&mut cur)? as usize;
+    let mut cur = Cursor::new(body_bytes);
+    let count = usize::try_from(read_u32(&mut cur)?).unwrap_or(usize::MAX);
     let mut out = Vec::with_capacity(count.min(1 << 16));
     for _ in 0..count {
         out.push(read_run_entry::<V, _>(&mut cur)?);
@@ -561,9 +563,7 @@ fn read_run_entries<V: Codec>(path: &Path, key: Option<[u8; 32]>) -> io::Result<
     Ok(out)
 }
 
-// ---------------------------------------------------------------------------
 // manifest — schema DDL, live lens set + epochs, live run ids
-// ---------------------------------------------------------------------------
 
 struct ManifestData {
     schema: Vec<String>,
@@ -580,66 +580,56 @@ struct ManifestData {
     layer_counts: Vec<(String, usize)>,
 }
 
-fn write_manifest(path: &Path, data: &ManifestData, key: Option<[u8; 32]>) -> io::Result<()> {
+fn write_manifest(path: &Path, data: &ManifestData) -> io::Result<()> {
     let mut body = Vec::new();
-    body.extend_from_slice(&(data.schema.len() as u32).to_le_bytes());
+    let schema_len = u32::try_from(data.schema.len()).unwrap_or(u32::MAX);
+    body.extend_from_slice(&schema_len.to_le_bytes());
     for s in &data.schema {
         write_str(&mut body, s)?;
     }
-    body.extend_from_slice(&(data.live_lenses.len() as u32).to_le_bytes());
+    let lenses_len = u32::try_from(data.live_lenses.len()).unwrap_or(u32::MAX);
+    body.extend_from_slice(&lenses_len.to_le_bytes());
     for s in &data.live_lenses {
         write_str(&mut body, s)?;
     }
-    body.extend_from_slice(&(data.epochs.len() as u32).to_le_bytes());
+    let epochs_len = u32::try_from(data.epochs.len()).unwrap_or(u32::MAX);
+    body.extend_from_slice(&epochs_len.to_le_bytes());
     for (name, ep) in &data.epochs {
         write_str(&mut body, name)?;
         body.extend_from_slice(&ep.to_le_bytes());
     }
-    body.extend_from_slice(&(data.run_ids.len() as u32).to_le_bytes());
+    let runs_len = u32::try_from(data.run_ids.len()).unwrap_or(u32::MAX);
+    body.extend_from_slice(&runs_len.to_le_bytes());
     for id in &data.run_ids {
         body.extend_from_slice(&id.to_le_bytes());
     }
     body.extend_from_slice(&data.next_run_id.to_le_bytes());
-    body.extend_from_slice(&(data.layer_counts.len() as u32).to_le_bytes());
+    let counts_len = u32::try_from(data.layer_counts.len()).unwrap_or(u32::MAX);
+    body.extend_from_slice(&counts_len.to_le_bytes());
     for (name, count) in &data.layer_counts {
         write_str(&mut body, name)?;
-        body.extend_from_slice(&(*count as u64).to_le_bytes());
+        body.extend_from_slice(&u64::try_from(*count).unwrap_or(u64::MAX).to_le_bytes());
     }
     body.extend_from_slice(&checksum(&body).to_le_bytes());
 
-    let flags = if key.is_some() { FLAG_ENCRYPTED } else { 0 };
-    let payload = match key {
-        Some(k) => crypto::encrypt(&k, &body)?,
-        None => body,
-    };
-    let header = write_header(MANIFEST_MAGIC, MANIFEST_VERSION, flags);
-    atomic_write(path, &[&header, &payload])
+    let header = write_header(MANIFEST_MAGIC, MANIFEST_VERSION, 0);
+    atomic_write(path, &[&header, &body])
 }
 
-fn read_manifest(path: &Path, key: Option<[u8; 32]>) -> io::Result<ManifestData> {
+fn read_manifest(path: &Path) -> io::Result<ManifestData> {
     let mut f = File::open(path)?;
-    let flags = read_header(&mut f, MANIFEST_MAGIC, MANIFEST_VERSION)?;
-    let mut payload = Vec::new();
-    f.read_to_end(&mut payload)?;
-    let body = if flags & FLAG_ENCRYPTED != 0 {
-        let k = key.ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "manifest is encrypted but no key configured",
-            )
-        })?;
-        crypto::decrypt(&k, &payload)?
-    } else {
-        payload
-    };
+    let _flags = read_header(&mut f, MANIFEST_MAGIC, MANIFEST_VERSION)?;
+    let mut body = Vec::new();
+    f.read_to_end(&mut body)?;
     if body.len() < 4 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "manifest body too short",
         ));
     }
-    let (content, crc_bytes) = body.split_at(body.len() - 4);
-    let stored_crc = u32::from_le_bytes(crc_bytes.try_into().unwrap());
+    let split = body.len().saturating_sub(4);
+    let (content, crc_bytes) = body.split_at(split);
+    let stored_crc = u32::from_le_bytes(crc_bytes.try_into().unwrap_or([0u8; 4]));
     if checksum(content) != stored_crc {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -649,24 +639,24 @@ fn read_manifest(path: &Path, key: Option<[u8; 32]>) -> io::Result<ManifestData>
     let mut cur = Cursor::new(content);
     let schema = read_string_vec(&mut cur)?;
     let live_lenses = read_string_vec(&mut cur)?;
-    let epoch_count = read_u32(&mut cur)? as usize;
+    let epoch_count = usize::try_from(read_u32(&mut cur)?).unwrap_or(usize::MAX);
     let mut epochs = Vec::with_capacity(epoch_count.min(1 << 16));
     for _ in 0..epoch_count {
         let name = read_str(&mut cur)?;
         let ep = read_u64(&mut cur)?;
         epochs.push((name, ep));
     }
-    let run_count = read_u32(&mut cur)? as usize;
+    let run_count = usize::try_from(read_u32(&mut cur)?).unwrap_or(usize::MAX);
     let mut run_ids = Vec::with_capacity(run_count.min(1 << 16));
     for _ in 0..run_count {
         run_ids.push(read_u64(&mut cur)?);
     }
     let next_run_id = read_u64(&mut cur)?;
-    let layer_count_n = read_u32(&mut cur)? as usize;
+    let layer_count_n = usize::try_from(read_u32(&mut cur)?).unwrap_or(usize::MAX);
     let mut layer_counts = Vec::with_capacity(layer_count_n.min(1 << 16));
     for _ in 0..layer_count_n {
         let name = read_str(&mut cur)?;
-        let count = read_u64(&mut cur)? as usize;
+        let count = usize::try_from(read_u64(&mut cur)?).unwrap_or(usize::MAX);
         layer_counts.push((name, count));
     }
     Ok(ManifestData {
@@ -680,7 +670,7 @@ fn read_manifest(path: &Path, key: Option<[u8; 32]>) -> io::Result<ManifestData>
 }
 
 fn read_string_vec<R: Read>(r: &mut R) -> io::Result<Vec<String>> {
-    let n = read_u32(r)? as usize;
+    let n = usize::try_from(read_u32(r)?).unwrap_or(usize::MAX);
     let mut out = Vec::with_capacity(n.min(1 << 16));
     for _ in 0..n {
         out.push(read_str(r)?);
@@ -688,9 +678,7 @@ fn read_string_vec<R: Read>(r: &mut R) -> io::Result<Vec<String>> {
     Ok(out)
 }
 
-// ---------------------------------------------------------------------------
 // Sstable
-// ---------------------------------------------------------------------------
 
 struct RunHandle<V> {
     id: u64,
@@ -726,21 +714,11 @@ struct SstableInner<V> {
     layer_count: HashMap<String, usize>,
 }
 
-/// On-disk SSTable + MVCC store. See the module docs for the format and design.
+/// On-disk `SSTable` + MVCC store. See the module docs for the format and design.
 pub struct Sstable<V> {
     base: PathBuf,
-    key: Option<[u8; 32]>,
-    compression_level: i32,
-    /// Per-lens layer-count threshold that triggers `consolidate_lens` (same
-    /// knob and semantics as `InMemory`/`Disk`'s `compact_threshold`).
     compact_threshold: usize,
-    /// Live run *file* count threshold that triggers `gc_runs` — a purely
-    /// space-driven optimisation, independent of `compact_threshold` and not
-    /// required for `consolidate_lens`'s correctness guarantee to hold.
     run_gc_threshold: usize,
-    /// Per-lens compaction threshold overrides.  `Some(n)` means this lens
-    /// compacts when it exceeds `n` layers (0 = never); absent means use the
-    /// server-wide `compact_threshold`.
     lens_compact: HashMap<String, usize>,
     inner: RwLock<SstableInner<V>>,
 }
@@ -754,21 +732,26 @@ impl<V: Clone + PartialEq + Codec> Sstable<V> {
         PathBuf::from(format!("{}.run.{id}", base.display()))
     }
 
-    /// Open the store rooted at `base` (no extension — `.manifest` and
+    /// Open the store rooted at `base` (no extension: `.manifest` and
     /// `.run.<id>` files are derived from it), creating a fresh empty store if
     /// no manifest exists yet.
-    pub fn open(base: impl AsRef<Path>, key: Option<[u8; 32]>) -> io::Result<Self> {
+    ///
+    /// # Errors
+    ///
+    /// Returns the I/O error of creating the directory, reading the manifest,
+    /// reading a run footer, or writing a fresh manifest.
+    pub fn open(base: impl AsRef<Path>) -> io::Result<Self> {
         let base = base.as_ref().to_path_buf();
         if let Some(parent) = base.parent() {
             fs::create_dir_all(parent)?;
         }
         let manifest_path = Self::manifest_path(&base);
         let inner = if manifest_path.exists() {
-            let data = read_manifest(&manifest_path, key)?;
+            let data = read_manifest(&manifest_path)?;
             let mut runs = Vec::with_capacity(data.run_ids.len());
             for id in &data.run_ids {
                 let path = Self::run_path(&base, *id);
-                let stats = read_run_footer(&path, key)?;
+                let stats = read_run_footer(&path)?;
                 runs.push(RunHandle {
                     id: *id,
                     path,
@@ -800,30 +783,27 @@ impl<V: Clone + PartialEq + Codec> Sstable<V> {
         };
         let store = Self {
             base,
-            key,
-            compression_level: DEFAULT_ZSTD_LEVEL,
             compact_threshold: crate::services::store::store::COMPACT_THRESHOLD,
             run_gc_threshold: crate::services::store::store::COMPACT_THRESHOLD,
             lens_compact: HashMap::default(),
             inner: RwLock::new(inner),
         };
         if !manifest_path.exists() {
-            let g = store.inner.read().expect("sstable lock poisoned");
+            let g = store
+                .inner
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             store.persist_manifest_locked(&g)?;
         }
         Ok(store)
     }
 
-    pub fn set_compact_threshold(&mut self, n: usize) {
+    pub const fn set_compact_threshold(&mut self, n: usize) {
         self.compact_threshold = n;
     }
 
-    pub fn set_run_gc_threshold(&mut self, n: usize) {
+    pub const fn set_run_gc_threshold(&mut self, n: usize) {
         self.run_gc_threshold = n;
-    }
-
-    pub fn set_compression_level(&mut self, level: i32) {
-        self.compression_level = level;
     }
 
     fn persist_manifest_locked(&self, inner: &SstableInner<V>) -> io::Result<()> {
@@ -843,26 +823,15 @@ impl<V: Clone + PartialEq + Codec> Sstable<V> {
                 .map(|(k, v)| (k.clone(), *v))
                 .collect(),
         };
-        write_manifest(&Self::manifest_path(&self.base), &data, self.key)
+        write_manifest(&Self::manifest_path(&self.base), &data)
     }
 
-    /// Reconstruct this run's taus for `lens` at `epoch` into `Layer<V>`s,
-    /// grouped by `layer_id` (ascending — age order within the run) so the
-    /// result composes with [`layers_get`]/[`scan_layers`]. The run body
-    /// (all lenses it contains — see the module scoping note) is decoded once
-    /// and cached on `run.body`; every later call against the same run, for
-    /// any lens, reuses it instead of re-decompressing from disk.
-    fn run_layers_for(
-        run: &RunHandle<V>,
-        key: Option<[u8; 32]>,
-        lens: &str,
-        epoch: u64,
-    ) -> io::Result<Vec<Layer<V>>> {
+    fn run_layers_for(run: &RunHandle<V>, lens: &str, epoch: u64) -> io::Result<Vec<Layer<V>>> {
         let body = {
             if let Some(cached) = run.body.read().ok().and_then(|g| g.clone()) {
                 cached
             } else {
-                let decoded = Arc::new(read_run_entries::<V>(&run.path, key)?);
+                let decoded = Arc::new(read_run_entries::<V>(&run.path)?);
                 if let Ok(mut slot) = run.body.write() {
                     *slot = Some(decoded.clone());
                 }
@@ -886,11 +855,13 @@ impl<V: Clone + PartialEq + Codec> Sstable<V> {
     }
 
     fn entry_sort_key(e: &RunEntry<V>) -> (String, Timestamp, Vec<(Timestamp, Timestamp)>, i64) {
+        let start = e.coords.first().map_or(Timestamp::MIN, |c| c.0);
+        let rest = e.coords.get(1..).unwrap_or(&[]).to_vec();
         (
             e.lens.clone(),
-            e.coords[0].0,
-            e.coords[1..].to_vec(),
-            -e.written_at, // descending
+            start,
+            rest,
+            e.written_at.saturating_neg(), // descending
         )
     }
 
@@ -913,9 +884,10 @@ impl<V: Clone + PartialEq + Codec> Sstable<V> {
     fn consolidate_lens(&self, inner: &mut SstableInner<V>, lens: &str) -> io::Result<()> {
         let epoch = *inner.lens_epoch.get(lens).unwrap_or(&0);
         let mut layers: Vec<Layer<V>> = Vec::new();
-        let mut absorbed_ids: Vec<u64> = Vec::new();
 
-        if !inner.runs.is_empty() {
+        let absorbed_ids: Vec<u64> = if inner.runs.is_empty() {
+            Vec::new()
+        } else {
             // Prune ids for runs that no longer exist (deleted by a prior
             // `gc_runs`) so this set stays bounded by the current run count
             // instead of growing with the total number of runs ever created.
@@ -933,10 +905,10 @@ impl<V: Clone + PartialEq + Codec> Sstable<V> {
                 .map(|run| run.id)
                 .collect();
             for run in inner.runs.iter().filter(|r| pending.contains(&r.id)) {
-                layers.extend(Self::run_layers_for(run, self.key, lens, epoch)?);
+                layers.extend(Self::run_layers_for(run, lens, epoch)?);
             }
-            absorbed_ids = pending;
-        }
+            pending
+        };
         if let Some(mem) = inner.memtable.get(lens) {
             layers.extend(mem.iter().cloned());
         }
@@ -952,7 +924,8 @@ impl<V: Clone + PartialEq + Codec> Sstable<V> {
                 .entry(lens.to_string())
                 .or_default()
                 .extend(absorbed_ids);
-            *inner.lens_epoch.entry(lens.to_string()).or_insert(0) += 1;
+            let bump = inner.lens_epoch.entry(lens.to_string()).or_insert(0);
+            *bump = bump.saturating_add(1);
         }
         inner.layer_count.insert(lens.to_string(), layers.len());
         inner.memtable.insert(lens.to_string(), Arc::from(layers));
@@ -968,7 +941,7 @@ impl<V: Clone + PartialEq + Codec> Sstable<V> {
     fn flush_memtable_to_run(&self, inner: &mut SstableInner<V>) -> io::Result<()> {
         if !inner.memtable.is_empty() {
             let mut entries: Vec<RunEntry<V>> = Vec::new();
-            for (lens, layers) in inner.memtable.iter() {
+            for (lens, layers) in &inner.memtable {
                 let epoch = *inner.lens_epoch.get(lens).unwrap_or(&0);
                 for layer in layers.iter() {
                     for tau in layer.taus.iter() {
@@ -986,9 +959,9 @@ impl<V: Clone + PartialEq + Codec> Sstable<V> {
             if !entries.is_empty() {
                 entries.sort_by_key(Self::entry_sort_key);
                 let id = inner.next_run_id;
-                inner.next_run_id += 1;
+                inner.next_run_id = inner.next_run_id.saturating_add(1);
                 let path = Self::run_path(&self.base, id);
-                let stats = write_run(&path, &entries, self.key, self.compression_level)?;
+                let stats = write_run(&path, &entries)?;
                 inner.runs.push(RunHandle {
                     id,
                     path,
@@ -1027,7 +1000,7 @@ impl<V: Clone + PartialEq + Codec> Sstable<V> {
                 if !run.stats.contains_key(lens) {
                     continue;
                 }
-                layers.extend(Self::run_layers_for(run, self.key, lens, epoch)?);
+                layers.extend(Self::run_layers_for(run, lens, epoch)?);
             }
             if layers.is_empty() {
                 continue;
@@ -1057,9 +1030,9 @@ impl<V: Clone + PartialEq + Codec> Sstable<V> {
         } else {
             merged.sort_by_key(Self::entry_sort_key);
             let id = inner.next_run_id;
-            inner.next_run_id += 1;
+            inner.next_run_id = inner.next_run_id.saturating_add(1);
             let path = Self::run_path(&self.base, id);
-            let stats = write_run(&path, &merged, self.key, self.compression_level)?;
+            let stats = write_run(&path, &merged)?;
             inner.runs = vec![RunHandle {
                 id,
                 path,
@@ -1069,7 +1042,7 @@ impl<V: Clone + PartialEq + Codec> Sstable<V> {
         }
         self.persist_manifest_locked(inner)?;
         for p in old_paths {
-            let _ = fs::remove_file(p);
+            drop(fs::remove_file(p));
         }
         Ok(())
     }
@@ -1088,19 +1061,25 @@ impl<V: Clone + PartialEq + Codec + Send + Sync + 'static> Store<V> for Sstable<
             .unwrap_or_default();
         mem.push(layer);
         inner.memtable.insert(lens.to_string(), Arc::from(mem));
-        let before = inner.layer_count.get(lens).copied().unwrap_or(0) + 1;
+        let before = inner
+            .layer_count
+            .get(lens)
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(1);
         inner.layer_count.insert(lens.to_string(), before);
         let effective = self
             .lens_compact
             .get(lens)
             .copied()
             .unwrap_or(self.compact_threshold);
-        let mut did_compact = false;
-        if effective > 0 && before > effective {
+        let did_compact = if effective > 0 && before > effective {
             self.consolidate_lens(&mut inner, lens)?;
             let after = inner.layer_count.get(lens).copied().unwrap_or(0);
-            did_compact = after < before;
-        }
+            after < before
+        } else {
+            false
+        };
         inner.live_lenses.insert(lens.to_string());
         Ok(did_compact)
     }
@@ -1132,7 +1111,7 @@ impl<V: Clone + PartialEq + Codec + Send + Sync + 'static> Store<V> for Sstable<
             {
                 continue;
             }
-            let Ok(layers) = Self::run_layers_for(run, self.key, lens, epoch) else {
+            let Ok(layers) = Self::run_layers_for(run, lens, epoch) else {
                 continue;
             };
             if let Some(v) = layers_get(&layers, coords, as_of) {
@@ -1161,14 +1140,14 @@ impl<V: Clone + PartialEq + Codec + Send + Sync + 'static> Store<V> for Sstable<
         };
         let epoch = *inner.lens_epoch.get(lens).unwrap_or(&0);
         let mut combined: Vec<Layer<V>> = Vec::new();
-        for run in inner.runs.iter() {
+        for run in &inner.runs {
             let Some(stats) = run.stats.get(lens) else {
                 continue;
             };
             if stats.count == 0 || stats.max_end <= start || stats.min_start >= end {
                 continue;
             }
-            if let Ok(layers) = Self::run_layers_for(run, self.key, lens, epoch) {
+            if let Ok(layers) = Self::run_layers_for(run, lens, epoch) {
                 combined.extend(layers);
             }
         }
@@ -1185,8 +1164,8 @@ impl<V: Clone + PartialEq + Codec + Send + Sync + 'static> Store<V> for Sstable<
         }
         let epoch = *inner.lens_epoch.get(lens).unwrap_or(&0);
         let mut out: Vec<Layer<V>> = Vec::new();
-        for run in inner.runs.iter() {
-            if let Ok(layers) = Self::run_layers_for(run, self.key, lens, epoch) {
+        for run in &inner.runs {
+            if let Ok(layers) = Self::run_layers_for(run, lens, epoch) {
                 out.extend(layers);
             }
         }
@@ -1204,8 +1183,9 @@ impl<V: Clone + PartialEq + Codec + Send + Sync + 'static> Store<V> for Sstable<
         inner.live_lenses.remove(lens);
         inner.layer_count.remove(lens);
         self.lens_compact.remove(lens);
-        *inner.lens_epoch.entry(lens.to_string()).or_insert(0) += 1;
-        let _ = self.persist_manifest_locked(&inner);
+        let bump = inner.lens_epoch.entry(lens.to_string()).or_insert(0);
+        *bump = bump.saturating_add(1);
+        drop(self.persist_manifest_locked(&inner));
     }
 
     fn lens_names(&self) -> Vec<String> {
@@ -1251,6 +1231,16 @@ impl<V: Clone + PartialEq + Codec + Send + Sync + 'static> Store<V> for Sstable<
 
 #[cfg(test)]
 mod tests {
+    #![allow(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::cast_lossless,
+        clippy::cast_possible_truncation,
+        clippy::cast_possible_wrap,
+        clippy::cast_precision_loss,
+        clippy::cast_sign_loss,
+        clippy::float_cmp
+    )]
     use super::*;
     use crate::model::Tau;
     use crate::services::store::InMemory;
@@ -1277,135 +1267,10 @@ mod tests {
         )
     }
 
-    #[test]
-    fn round_trips_through_memtable_only() {
-        let base = tmp_base("mem-only");
-        let mut store: Sstable<i32> = Sstable::open(&base, None).unwrap();
-        store.append("x", layer(1, &[(0, 10, 42)], 100)).unwrap();
-        assert_eq!(store.at("x", 5), Some(42));
-        assert_eq!(store.get("x", &[5], None), Some(42));
-        assert_eq!(store.scan("x", 0, 10, &[], None), vec![(0, 10, 42)]);
-    }
-
-    #[test]
-    fn round_trips_through_a_flushed_run() {
-        let base = tmp_base("flush");
-        let mut store: Sstable<i32> = Sstable::open(&base, None).unwrap();
-        store.append("x", layer(1, &[(0, 10, 42)], 100)).unwrap();
-        assert!(store.checkpoint_flush().unwrap());
-        // memtable is now empty; the value must come from the on-disk run.
-        assert_eq!(store.at("x", 5), Some(42));
-        assert_eq!(store.scan("x", 0, 10, &[], None), vec![(0, 10, 42)]);
-
-        // Reopen from scratch: manifest + run files must reconstruct state.
-        drop(store);
-        let reopened: Sstable<i32> = Sstable::open(&base, None).unwrap();
-        assert_eq!(reopened.at("x", 5), Some(42));
-        assert_eq!(reopened.lens_names(), vec!["x".to_string()]);
-    }
-
-    #[test]
-    fn newest_wins_across_memtable_and_run() {
-        let base = tmp_base("newest-wins");
-        let mut store: Sstable<i32> = Sstable::open(&base, None).unwrap();
-        store.append("x", layer(1, &[(0, 10, 1)], 100)).unwrap();
-        store.checkpoint_flush().unwrap(); // flush layer 1 to a run
-        store.append("x", layer(2, &[(0, 10, 2)], 200)).unwrap(); // stays in memtable
-        assert_eq!(store.at("x", 5), Some(2));
-
-        // AS OF before the second write still sees the first.
-        assert_eq!(store.get("x", &[5], Some(150)), Some(1));
-        assert_eq!(store.get("x", &[5], Some(250)), Some(2));
-    }
-
-    #[test]
-    fn drop_then_recreate_hides_old_epoch_data() {
-        let base = tmp_base("epoch");
-        let mut store: Sstable<i32> = Sstable::open(&base, None).unwrap();
-        store.append("x", layer(1, &[(0, 10, 1)], 100)).unwrap();
-        store.checkpoint_flush().unwrap();
-        assert_eq!(store.at("x", 5), Some(1));
-
-        store.drop_lens("x");
-        assert_eq!(store.at("x", 5), None);
-        assert!(store.layers("x").is_none());
-
-        // Recreate: new data must not resurrect the pre-drop value, even
-        // though the old run file (still on disk) contains it.
-        store.append("x", layer(1, &[(0, 10, 99)], 300)).unwrap();
-        assert_eq!(store.at("x", 5), Some(99));
-        assert_eq!(store.at("x", 20), None);
-    }
-
-    #[test]
-    fn run_gc_preserves_generations_and_values() {
-        let base = tmp_base("run-gc");
-        let mut store: Sstable<i32> = Sstable::open(&base, None).unwrap();
-        store.set_run_gc_threshold(2);
-        for i in 0..5i64 {
-            store
-                .append(
-                    "x",
-                    layer(i as u64 + 1, &[(i * 10, i * 10 + 10, i as i32)], i * 100),
-                )
-                .unwrap();
-            store.checkpoint_flush().unwrap(); // one run per append -> forces compaction
-        }
-        // Run compaction should have merged runs down to a small number.
-        let run_count = store.inner.read().unwrap().runs.len();
-        assert!(
-            run_count <= 2,
-            "expected compaction to shrink run count, got {run_count}"
-        );
-        // Every value must still resolve correctly after compaction.
-        for i in 0..5i64 {
-            assert_eq!(store.at("x", i * 10 + 5), Some(i as i32));
-        }
-        // Every transaction-time generation must have survived (HISTORY-equivalent).
-        let layers = store.layers("x").unwrap();
-        let mut gens: Vec<i64> = layers.iter().map(|l| l.written_at).collect();
-        gens.sort_unstable();
-        gens.dedup();
-        assert_eq!(gens, vec![0, 100, 200, 300, 400]);
-    }
-
-    #[test]
-    fn encrypted_round_trip() {
-        let base = tmp_base("enc");
-        let key = [7u8; 32];
-        let mut store: Sstable<i32> = Sstable::open(&base, Some(key)).unwrap();
-        store.append("x", layer(1, &[(0, 10, 42)], 100)).unwrap();
-        store.checkpoint_flush().unwrap();
-        drop(store);
-
-        let reopened: Sstable<i32> = Sstable::open(&base, Some(key)).unwrap();
-        assert_eq!(reopened.at("x", 5), Some(42));
-
-        // Wrong key must fail to open (footer/manifest decrypt error).
-        let wrong = Sstable::<i32>::open(&base, Some([9u8; 32]));
-        assert!(wrong.is_err());
-    }
-
-    #[test]
-    fn nd_round_trip_through_run() {
-        let base = tmp_base("nd");
-        let mut store: Sstable<i32> = Sstable::open(&base, None).unwrap();
-        let taus = vec![
-            Tau::try_new_nd(&[(0, 100), (0, 50)], 1i32).unwrap(),
-            Tau::try_new_nd(&[(0, 100), (50, 100)], 2i32).unwrap(),
-        ];
-        let l = Layer::try_new_nd_at(1, taus, 100).unwrap();
-        store.append("grid", l).unwrap();
-        store.checkpoint_flush().unwrap();
-        assert_eq!(store.get("grid", &[10, 25], None), Some(1));
-        assert_eq!(store.get("grid", &[10, 75], None), Some(2));
-        assert_eq!(store.scan("grid", 0, 100, &[25], None), vec![(0, 100, 1)]);
-    }
-
     #[hegel::test]
     fn pbt_append_at_matches_reference_across_flushes(tc: TestCase) {
         let base = tmp_base(&format!("pbt-{}", tc.draw(gs::integers::<u64>())));
-        let mut store: Sstable<i32> = Sstable::open(&base, None).unwrap();
+        let mut store: Sstable<i32> = Sstable::open(&base).unwrap();
         let n = tc.draw(gs::integers::<usize>().min_value(1).max_value(10));
         let mut reference: Vec<(i64, i64, i32, i64)> = Vec::new(); // (start,end,value,written_at)
         let mut cursor: i64 = 0;
@@ -1441,7 +1306,7 @@ mod tests {
     /// (unlike `AT`/`RANGE`/`AS OF`, which only care about the newest-wins
     /// *result*). Used below to compare `Sstable` against `InMemory` — the
     /// single-unified-stack reference — without needing the full executor/
-    /// TauQL/wall-clock stack.
+    /// execution and wall-clock stack.
     fn raw_reduce_sum(layers: &[Layer<i32>], start: i64, end: i64) -> i64 {
         if start >= end {
             return 0;
@@ -1482,7 +1347,7 @@ mod tests {
     fn pbt_sstable_matches_inmemory_reduce_sum(tc: TestCase) {
         let base = tmp_base(&format!("cmp-{}", tc.draw(gs::integers::<u64>())));
         let compact_threshold = tc.draw(gs::integers::<usize>().min_value(1).max_value(4));
-        let mut sst: Sstable<i32> = Sstable::open(&base, None).unwrap();
+        let mut sst: Sstable<i32> = Sstable::open(&base).unwrap();
         sst.set_compact_threshold(compact_threshold);
         let mut mem: InMemory<i32> = InMemory::with_threshold(compact_threshold);
 

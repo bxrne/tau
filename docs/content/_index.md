@@ -6,103 +6,109 @@ template = "index.html"
 page_template = "page.html"
 +++
 
-<p class="hero__lede">Tau is a <b>bitemporal</b> time-series database built for financial workloads. Every fact keeps <span class="t-valid">when it was true</span> and <span class="t-tx">when you learned it</span>. Corrections are appends — nothing is ever overwritten. <code>AT … AS OF</code> replays exactly what you believed at any past moment, so backtests can't see restated prices. <b>Lua triggers</b> compute Sharpe ratios, rolling stats, and risk signals on write or on a schedule.</p>
+<p class="hero__lede">Tau is an <b>embeddable bitemporal</b> time-series engine for Rust and Python. Every fact keeps <span class="t-valid">when it was true</span> and <span class="t-tx">when you learned it</span>. Corrections are appends, so nothing is ever overwritten. A query can replay exactly what the engine believed at any past moment, and a backtest cannot see a restated price. Compose <b>lenses</b> to transform, aggregate or materialise signals over the same data, lazily or eagerly.</p>
 
-<p class="hero__links"><a href="#quickstart">Quickstart</a> · <a href="/docs/examples/#backtesting-point-in-time-correctness">Finance examples</a> · <a href="/docs/scripting/">Lua scripting</a> · <a href="https://github.com/bxrne/tau">GitHub</a></p>
+<p class="hero__links"><a href="#quickstart">Quickstart</a> · <a href="/docs/examples/">Examples</a> · <a href="/docs/pytau/">Python API</a> · <a href="https://github.com/bxrne/tau">GitHub</a></p>
 
-<div class="stack" role="img" aria-label="Two appended layers for the lens px over the same valid-time interval. The newer layer answers AT with 100.0; AT AS OF day one answers from the older layer with 100.4.">
+<div class="stack" role="img" aria-label="Two appended layers for the lens px over the same valid-time interval. The newer layer answers at with 100.0; at as of day one answers from the older layer with 100.4.">
   <div class="stack__head"><span class="t-valid">valid time →</span><span class="t-tx">written_at ↓</span></div>
   <div class="stack__lanes">
     <div class="stack__lane">
       <span class="stack__gen t-tx">day 1</span>
-      <span class="stack__bar stack__bar--old">APPEND LENS px 0 3600 100.4<em>the 09:00 bar prints</em></span>
+      <span class="stack__bar stack__bar--old">px.append(0, 3600, 100.4)<em>the 09:00 bar prints</em></span>
     </div>
     <div class="stack__lane">
       <span class="stack__gen t-tx">day 2</span>
-      <span class="stack__bar stack__bar--new">APPEND LENS px 0 3600 100.0<em>the exchange restates it</em></span>
+      <span class="stack__bar stack__bar--new">px.append(0, 3600, 100.0)<em>the exchange restates it</em></span>
     </div>
     <span class="stack__probe" aria-hidden="true"><i>t&nbsp;=&nbsp;1800</i></span>
   </div>
   <div class="stack__queries">
-    <span class="q q--now"><span class="q__prompt">τ:</span> AT LENS px 1800 <span class="q__arrow">→</span> <b>VAL f100.0</b><span class="q__note">today's truth · newest layer wins</span></span>
-    <span class="q q--asof"><span class="q__prompt">τ:</span> AT LENS px 1800 <span class="q__asof">AS OF day-1</span> <span class="q__arrow">→</span> <b class="t-tx">VAL f100.4</b><span class="q__note">what you actually traded on</span></span>
+    <span class="q q--now"><span class="q__prompt">τ:</span> px[1800] <span class="q__arrow">→</span> <b>100.0</b><span class="q__note">today's truth · newest layer wins</span></span>
+    <span class="q q--asof"><span class="q__prompt">τ:</span> px.at(1800, as_of=day_1) <span class="q__arrow">→</span> <b class="t-tx">100.4</b><span class="q__note">what you actually traded on</span></span>
   </div>
 </div>
 
-<p class="stack__cap">One question, two honest answers. The restated value never deletes the original — it stacks on top, the newest layer wins, and both clocks stay queryable forever. No look-ahead bias. No lost corrections. No mutable state.</p>
+<p class="stack__cap">One question, two honest answers. The restated value never deletes the original. It stacks on top, the newest layer wins, and both clocks stay queryable forever. No look-ahead bias. No lost corrections. No mutable state.</p>
 
-## Why Tau for finance
+## Why two times
 
-Most time-series stores have one axis of time and mutate in place. A restated price overwrites the original. A backtest sees the corrected data and silently cheats. Tau keeps both axes and mutates nothing.
+Most time-series stores have one axis of time and mutate in place. A restated price overwrites the original, and a backtest silently cheats. Tau keeps both axes and mutates nothing.
 
 <div class="axes">
 <div class="axes--valid">
 <h4>Valid time</h4>
-<p>When a fact was true in the world — the half-open interval <code>[start, end)</code> you query with <code>AT</code>, <code>RANGE</code> and <code>REDUCE</code>.</p>
+<p>When a fact was true in the world: the half-open interval <code>[start, end)</code> that <code>at</code>, <code>range</code> and <code>reduce</code> query.</p>
 </div>
 <div class="axes--tx">
 <h4>Transaction time</h4>
-<p>When Tau learned it — stamped on every append, wound back with <code>AT … AS OF</code>, and audited with <code>HISTORY</code>.</p>
+<p>When Tau learned it: stamped on every append, rewound with <code>at_as_of</code>, and audited with <code>history</code>.</p>
 </div>
 </div>
-
 
 ## What that buys you
 
 <ul class="pillars">
-<li><b>Corrections are appends.</b> <span>Exchange restatements, corporate actions, recalibrated feeds — the newest layer wins at any overlap; the belief it replaced stays queryable forever.</span></li>
-<li><b>Point-in-time backtesting.</b> <span><code>AT LENS px t AS OF &lt;trade-day&gt;</code> gives you exactly the price your strategy saw that day. No look-ahead bias, ever.</span></li>
-<li><b>Stack transformations on the same data.</b> <span><code>DERIVE</code> for lazy re-evaluation against the latest corrections. <code>XDERIVE</code> for materialised auto-refreshing signals. Compose a spread, a rolling stat, a risk metric — all over the same base lens, all time-travel-aware.</span></li>
-<li><b>Lua triggers.</b> <span>Write Sharpe ratios, rolling stddev, VaR, or position-keeping logic in Lua. Fire on write, on a schedule, or on demand. Sandbox-gated host API: <code>tau.exec</code>, <code>tau.range</code>, <code>tau.clock</code>.</span></li>
-<li><b>N-dimensional lenses.</b> <span><code>CREATE LENS quote float AXES (time, instrument, venue)</code> — box-shaped facts, one coordinate per axis. Query a single instrument at a venue, or sweep time across the whole grid.</span></li>
-<li><b>Proven correct.</b> <span>Compaction preserves every <code>AT</code>, <code>RANGE</code>, <code>REDUCE</code>, <code>AS OF</code>, and <code>HISTORY</code> result — enforced by property-based tests and deterministic simulation on every build.</span></li>
+<li><b>Corrections are appends.</b> <span>Restatements, corporate actions, recalibrated feeds: the newest layer wins at any overlap, and the belief it replaced stays queryable forever.</span></li>
+<li><b>Point-in-time backtesting.</b> <span><code>at_as_of(lens, t, trade_day)</code> gives exactly the price your strategy saw. No look-ahead bias.</span></li>
+<li><b>Composable lenses.</b> <span><code>derive</code> for lazy re-evaluation against the latest corrections. <code>xderive</code> for materialised signals that refresh on write. Compose a spread, a rolling stat or a risk metric over the same base lens.</span></li>
+<li><b>Multi-dimensional lenses.</b> <span>Declare extra axes such as instrument or venue. A tau is then a box with one coordinate per axis, and you query one coordinate per axis or sweep time with the rest fixed.</span></li>
+<li><b>Embeddable.</b> <span>One library with zero runtime dependencies in the default Rust build. Use <code>libtau</code> from Rust or <code>tau</code> from Python. There is no server.</span></li>
+<li><b>Proven correct.</b> <span>Compaction preserves every <code>at</code>, <code>range</code>, <code>reduce</code>, <code>as_of</code> and <code>history</code> result. Verus proofs and Hegel property tests enforce the core invariants on every build.</span></li>
 </ul>
 
 <div class="chips">
-<a class="chip" href="/docs/examples/#backtesting-point-in-time-correctness"><b>Backtesting</b> · point-in-time prices</a>
-<a class="chip" href="/docs/scripting/"><b>Scripting</b> · Lua triggers &amp; stats</a>
-<a class="chip" href="/docs/examples/#iot-sensor-telemetry-with-corrections"><b>IoT</b> · recalibration</a>
+<a class="chip" href="/docs/examples/"><b>Examples</b> · Python and Rust</a>
+<a class="chip" href="/docs/pytau/"><b>Python</b> · the full API</a>
+<a class="chip" href="/docs/testing/"><b>Verification</b> · proofs and properties</a>
 </div>
-
 
 ## Quickstart
 
-Install the server and client — release binary, cargo, or Docker:
+Python, with <code>uv</code>:
 
 ```bash
-# Release binary (Linux x86_64)
-curl -fsSL https://github.com/bxrne/tau/releases/latest/download/tau-x86_64-linux -o tau
-chmod +x tau && sudo mv tau /usr/local/bin/
-
-# …or cargo
-cargo install --git https://github.com/bxrne/tau tau tauctl
-
-# …or Docker
-docker run -p 7070:7070 ghcr.io/bxrne/tau:latest
+uv pip install tau
 ```
 
-Start an in-memory server on `127.0.0.1:7070` with `tau`, then drive it from `tauctl`:
+```python
+import tau
 
-```
-τ: connect demo 127.0.0.1:7070
-τ: CREATE DATABASE market
-τ: CREATE LENS px float
-τ: APPEND LENS px 0 3600 100.0, 3600 7200 101.2
-τ: AT LENS px 1800
-VAL f100
+engine = tau.Tau()
+temp = engine.create_lens("temp", "float")
+temp.append(0, 3600, 18.5)
+
+print(temp[1800])                # 18.5
+print(temp[0:3600])              # [(0, 3600, 18.5)]
+
+temp.append(0, 3600, 20.0)       # a correction
+print(temp[1800])                # 20.0
 ```
 
+Rust, with <code>cargo</code>:
+
+```bash
+cargo add libtau
+```
+
+```rust
+use libtau::{Tau, Type};
+
+let engine = Tau::in_memory();
+let temp = engine.create_lens("temp", Type::Float)?;
+temp.append(0, 3600, 18.5)?;
+let value = temp.at(1800)?;
+```
 
 ## Where next
 
-- [Lua Scripting](/docs/scripting/) — triggers, cron, host API, finance examples (Sharpe, rolling stddev)
-- [Examples](/docs/examples/) — copy-pasteable: backtesting, spreads, IoT, observability
-- [Tutorial](/docs/tutorial/) — a full correction-and-audit story, end to end
-- [TauQL reference](/docs/tauql/) — every statement, the grammar, and the wire protocol
-- [How it works](/docs/how-it-works/) — the kernel, layers, compaction, storage and the WAL
-- [Simulation testing](/docs/dst/) — the oracle, fault injection, and why seeds reproduce bugs
-- [Configuration](/docs/configuration/) — backends, TLS, auth, metrics, and limits
+- [Overview](/docs/overview/): the data model, layers, lenses and compaction.
+- [How it works](/docs/how-it-works/): storage, the WAL and design decisions.
+- [Python](/docs/pytau/): every method of the `tau` module.
+- [Tutorial](/docs/tutorial/): a full correction-and-audit story.
+- [Examples](/docs/examples/): copy-pasteable snippets.
+- [Verification](/docs/testing/): Verus proofs and Hegel property tests.
 
 ---
 
-<em class="colophon">Open source under the <a href="https://github.com/bxrne/tau/blob/master/LICENSE">Apache 2.0 license</a>. Correctness is enforced by property-based tests, deterministic simulation, and fuzzing — see <a href="/docs/testing/">Testing</a>.</em>
+<em class="colophon">Open source under the <a href="https://github.com/bxrne/tau/blob/master/LICENSE">Apache 2.0 license</a>. Correctness is enforced by Verus proofs and Hegel property tests. See <a href="/docs/testing/">Verification</a>.</em>

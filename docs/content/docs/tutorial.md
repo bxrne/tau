@@ -1,215 +1,226 @@
 +++
-title = "Tutorial: Sensor Drift Correction"
-date = 2026-06-02
+title = "Tutorial: Record a Correction and Query the Past"
+date = 2026-12-06
 template = "page.html"
 +++
 
-This walkthrough shows Tau's core value proposition end-to-end: recording a time series, receiving a correction, querying both the old and new state, and understanding how compaction preserves all results.
+This tutorial records a time series, applies a correction, and queries both the
+old and the new belief. It shows that compaction preserves every result.
 
-The scenario: a temperature sensor was miscalibrated for the first hour of a deployment. The vendor issues a correction an hour later. You need to record both the original readings and the corrected ones, and be able to query either.
+The scenario: a temperature sensor was miscalibrated for its first hour. The
+vendor sends a correction one hour later. You need to keep both the original
+readings and the corrected ones, and query either.
 
----
+Every step is shown in Python and in Rust. The unit is seconds.
 
-## Prerequisites
+## Step 1: create an engine and a lens
 
-Install the server and client (see [the README](https://github.com/bxrne/tau#install) for release binaries, `cargo install`, and Docker):
+Python:
 
-```bash
-cargo install --git https://github.com/bxrne/tau tau
-cargo install --git https://github.com/bxrne/tau tauctl
+```python
+import tau
+
+engine = tau.Tau()
+temp = engine.create_lens("temperature", "float")
 ```
 
-Start the server:
+Rust:
 
-```bash
-tau
+```rust
+use libtau::{Tau, Type};
+
+let engine = Tau::in_memory();
+let temp = engine.create_lens("temperature", Type::Float)?;
 ```
 
-In a second terminal, open the client:
+`Tau()` creates an in-memory engine with a `default` database. The lens is a
+`BaseLens`: it accepts writes.
 
-```bash
-tauctl
+## Step 2: record the original readings
+
+The sensor reported from hour 0 to hour 2.
+
+Python:
+
+```python
+temp.append_batch([(0, 3600, 18.5), (3600, 7200, 21.0)])
+print(temp.at(1800))     # 18.5
+print(temp.at(5400))     # 21.0
+print(temp.range(0, 7200))
+print(temp.avg(0, 7200)) # 19.75, weighted by duration
 ```
 
----
+Rust:
 
-## Step 1 — Set up the database
+```rust
+use libtau::{Tau, Type, Value};
 
-```
-τ: connect local 127.0.0.1:7070
-τ: CREATE DATABASE sensors
-→ OK
-
-τ: CREATE LENS temperature float
-→ OK
-```
-
-The `CREATE DATABASE` call sets `sensors` as the active database. All subsequent lens operations target it.
-
----
-
-## Step 2 — Record the original readings
-
-The sensor reported data from hour 0 to hour 2 (timestamps in seconds):
-
-```
-τ: APPEND LENS temperature 0 3600 18.5, 3600 7200 21.0
-→ OK
+let engine = Tau::in_memory();
+let temp = engine.create_lens("temperature", Type::Float)?;
+temp.append_batch(vec![(0, 3600, Value::Float(18.5)), (3600, 7200, Value::Float(21.0))])?;
+let at_1800 = temp.at(1800)?;
+let average = temp.avg(0, 7200)?;
 ```
 
-This writes one layer with two adjacent intervals. Query a point in each interval:
+## Step 3: apply a correction
 
-```
-τ: AT LENS temperature 1800
-→ VAL f18.5
+The vendor confirms that the first hour read 1.5 low.
 
-τ: AT LENS temperature 5400
-→ VAL f21
-```
+Python:
 
-Inspect the full range:
-
-```
-τ: RANGE LENS temperature 0 7200
-→ RANGE 2; 0:3600:f18.5; 3600:7200:f21
+```python
+temp.append(0, 3600, 20.0)
+print(temp.at(1800))     # 20.0
+print(temp.at(5400))     # 21.0, unchanged
 ```
 
-Compute the time-weighted average:
+Rust:
 
-```
-τ: REDUCE LENS temperature 0 7200 USING avg
-→ VAL f19.75
-```
-
----
-
-## Step 3 — Apply a correction
-
-The vendor confirms the first hour was reading 1.5 °C low. Issue a correction for `[0, 3600)`:
-
-```
-τ: APPEND LENS temperature 0 3600 20.0
-→ OK
+```rust
+use libtau::{Tau, Type};
+let engine = Tau::in_memory();
+let temp = engine.create_lens("temperature", Type::Float)?;
+temp.append(0, 3600, 20.0)?;
 ```
 
-This writes a second layer covering the same interval. Tau never touches the original data — the old layer still exists on disk. Query the same points again:
+The second append is a new layer. It covers `[0, 3600)` and it is newer, so it
+wins there. The interval `[3600, 7200)` is untouched, because the new layer does
+not cover it. Tau never modified the first layer.
 
-```
-τ: AT LENS temperature 1800
-→ VAL f20
+## Step 4: query the past
 
-τ: AT LENS temperature 5400
-→ VAL f21
-```
+The engine stamps each layer with `written_at` from its clock. Pin the clock to
+make the two writes distinct.
 
-The corrected value wins at `t=1800` because layer 2 has a higher ID than layer 1 (newest-layer-wins). The second interval `[3600, 7200)` is unchanged — layer 2 doesn't cover it, so layer 1 still wins there.
+Python:
 
-```
-τ: RANGE LENS temperature 0 7200
-→ RANGE 2; 0:3600:f20; 3600:7200:f21
+```python
+engine.set_fixed_clock_ms(1_000)
+temp.append(0, 3600, 18.5)
+engine.set_fixed_clock_ms(2_000)
+temp.append(0, 3600, 20.0)
 
-τ: REDUCE LENS temperature 0 7200 USING avg
-→ VAL f20.5
-```
-
-The aggregate now reflects the correction.
-
----
-
-## Step 4 — Audit the correction history
-
-`HISTORY LENS` shows every layer that exists for the lens:
-
-```
-τ: HISTORY LENS temperature
-→ LAYERS 2; 1:<ts>:0:7200; 2:<ts>:0:3600
+print(temp.at(1800))                   # 20.0
+print(temp.at(1800, as_of=1_500))      # 18.5, what the engine believed before the fix
+print(temp.history())                 # [LayerInfo(...), LayerInfo(...)]
 ```
 
-Each entry: `<layer_id>:<written_at_ms>:<min_start>:<max_end>`.
+Rust:
 
-To see what the lens looked like before the correction, wind the transaction clock back with `AS OF` (using a timestamp between the two appends), or query a specific layer directly:
+```rust
+use libtau::{Tau, Type};
+let engine = Tau::in_memory();
+let temp = engine.create_lens("temperature", Type::Float)?;
+engine.clock().set_fixed_now_ms(1_000);
+temp.append(0, 3600, 18.5)?;
+engine.clock().set_fixed_now_ms(2_000);
+temp.append(0, 3600, 20.0)?;
 
-```
-τ: AT LENS temperature 1800 AS OF <ts-before-correction>
-→ VAL f18.5
-
-τ: AT LENS temperature 1800 LAYER 1
-→ VAL f18.5
-```
-
-`AS OF` filters to layers written at or before the given wall-clock time (the `written_at` values `HISTORY` printed above); `LAYER 1` reads one layer by id. Either way the original reading is intact — nothing was overwritten.
-
----
-
-## Step 5 — Add a derived lens
-
-Derive a Fahrenheit lens from the corrected Celsius data:
-
-```
-τ: DERIVE LENS fahrenheit AS temperature * 9.0 / 5.0 + 32.0
-→ OK
-
-τ: AT LENS fahrenheit 1800
-→ VAL f68
-
-τ: REDUCE LENS fahrenheit 0 7200 USING avg
-→ VAL f68.9
+let now = temp.at(1800)?;
+let past = temp.at_as_of(1800, 1_500)?;
+engine.clock().clear_fixed();
 ```
 
-Derived lenses are lazy closures — nothing is materialised. Every query re-evaluates the expression against the current layer stack, so the derived lens always reflects the latest correction automatically.
+The original reading is intact. A backtest as of `1_500` sees `18.5`, exactly
+what was known then.
 
-Add a smoothed 10-minute rolling average:
+## Step 5: add a derived lens and a materialised lens
 
-```
-τ: DERIVE LENS temp_smooth AS avg(temperature, -600, 0)
-→ OK
+Python:
 
-τ: AT LENS temp_smooth 3000
-→ VAL f20
-```
+```python
+fahrenheit = engine.derive("fahrenheit", temp * 9.0 / 5.0 + 32.0)
+print(fahrenheit.at(1800))    # 68.0
 
----
-
-## Step 6 — Batch a correction atomically
-
-Suppose two intervals need correcting together. Use `START TRANSACTION` to apply them as a single atomic unit:
-
-```
-τ: START TRANSACTION
-→ OK
-
-τ: APPEND LENS temperature 0 1800 20.1
-→ OK
-
-τ: APPEND LENS temperature 1800 3600 19.9
-→ OK
-
-τ: COMMIT
-→ OK
+smooth = engine.xderive("temp_smooth", tau.avg("temperature", -600, 0), (0, 7200))
+print(smooth.at(3000))
 ```
 
-Both appends were buffered until `COMMIT`. No other connection saw partial state during the transaction. `ROLLBACK` would have discarded both.
+Rust:
 
----
-
-## Step 7 — Compaction
-
-After enough corrections the lens accumulates layers, and compaction fires automatically once the count exceeds the configured threshold (default 8). It runs inline, never as a background job.
-
-Compaction canonicalises **within each transaction-time generation** (layers sharing a `written_at`) and never merges across them — that is what keeps `AS OF` and `HISTORY` exact. So corrections made at *different* times stay as distinct one-layer generations:
-
-```
-τ: HISTORY LENS temperature
-→ LAYERS 3; 2:<ts₁>:0:3600; 3:<ts₂>:0:1800; 4:<ts₃>:1800:3600
+```rust
+use libtau::{Tau, Type, lens, avg};
+let engine = Tau::in_memory();
+let temp = engine.create_lens("temperature", Type::Float)?;
+let fahrenheit = engine.derive("fahrenheit", lens("temperature") * 9.0 / 5.0 + 32.0, None)?;
+let smooth = engine.xderive("temp_smooth", avg("temperature", -600, 0), Some((0, 7200)))?;
 ```
 
-whereas appends made in the *same* instant — a `BATCH APPEND`, or a tight ingest loop — share a generation and collapse to one canonical layer. Either way, **every previous `AT`, `RANGE`, `REDUCE`, `AS OF`, and `HISTORY` result is identical** before and after compaction: it is a provable normalisation, checked by property tests and the deterministic simulation tester on every build.
+A derived lens is lazy. Every query re-evaluates it against the latest
+corrections. A materialised lens is computed once and refreshed when a source
+changes.
 
----
+## Step 6: batch a correction in a transaction
+
+Python:
+
+```python
+with engine.transaction():
+    temp.append(0, 1800, 20.1)
+    temp.append(1800, 3600, 19.9)
+```
+
+Rust:
+
+```rust
+use libtau::{Tau, Type};
+let engine = Tau::in_memory();
+let temp = engine.create_lens("temperature", Type::Float)?;
+engine.transaction(|e| {
+    e.append("temperature", 0, 1800, 20.1)?;
+    e.append("temperature", 1800, 3600, 19.9)
+})?;
+```
+
+Both appends apply together or not at all. No reader sees a half-applied
+transaction.
+
+## Step 7: compaction
+
+After many corrections a lens accumulates layers. When the count passes the
+threshold (default 8) the engine compacts the stack inline. It runs within each
+transaction-time generation and never merges generations. So corrections made
+at different times stay as separate generations, and `as_of` and `history`
+remain exact. Every `at`, `range`, `reduce`, `as_of` and `history` result is
+the same before and after compaction. This is a property test invariant, not a
+convention.
+
+## Step 8: persist and reopen
+
+Python:
+
+```python
+import tempfile
+from pathlib import Path
+
+with tempfile.TemporaryDirectory() as tmp:
+    path = str(Path(tmp) / "tau.wal")
+    engine = tau.Tau.open_wal(path)
+    engine.create_lens("x", "int")
+    engine.append("x", 0, 10, 42)
+    del engine
+    reopened = tau.Tau.open_wal(path)
+    print(reopened.at("x", 5))    # 42
+```
+
+Rust:
+
+```rust
+use libtau::Tau;
+let path = std::env::temp_dir().join("tau-tutorial.wal");
+let engine = Tau::open_wal(&path)?;
+engine.create_lens("x", libtau::Type::Int)?;
+engine.append("x", 0, 10, 42)?;
+drop(engine);
+let reopened = Tau::open_wal(&path)?;
+let value = reopened.at("x", 5)?;
+```
+
+The WAL replays on open, so the data survives a restart.
 
 ## What to read next
 
-- [TauQL Reference](/docs/tauql/) — all statements, operators, and response formats.
-- [Overview](/docs/overview/) — the data model in depth.
-- [How it works](/docs/how-it-works/) — compaction algorithm, WAL, concurrency.
-- [Configuration](/docs/configuration/) — WAL encryption, TLS, auth, metrics.
+- [Python reference](/docs/pytau/): every method.
+- [Overview](/docs/overview/): the data model in depth.
+- [How it works](/docs/how-it-works/): compaction, WAL and concurrency.
+- [Verification](/docs/testing/): the proofs and the property tests.

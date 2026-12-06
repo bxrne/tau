@@ -1,222 +1,249 @@
 +++
 title = "Examples"
-date = 2026-07-02
+date = 2026-12-06
 template = "page.html"
 +++
 
-Short, copy-pasteable TauQL for common workloads. Every snippet is a `tauctl` session
-(`τ:` is the prompt); keywords are UPPERCASE, type names and aggregate functions are lowercase.
-Timestamps are opaque `i64` — pick a unit (here: seconds, unless noted) and stay consistent.
+Short, copy-pasteable examples for common workloads. Each one is shown in
+Python and in Rust. Timestamps are opaque `i64` values. These examples use
+seconds.
 
-For the full grammar see the [TauQL reference](/docs/tauql/); for the data model see the
+For the full API see the [Python reference](/docs/pytau/) and the
 [overview](/docs/overview/).
 
----
+## IoT: sensor telemetry with corrections
 
-## IoT — sensor telemetry with corrections
+A fleet reports readings. A device is recalibrated and its history is
+restated. Nothing is overwritten, and you can still ask what you believed
+before the fix.
 
-A fleet reports readings; a device is later recalibrated and its history restated. Nothing is
-overwritten, and you can still ask what you believed before the fix.
+Python:
 
-```
-τ: CREATE DATABASE fleet
-τ: CREATE LENS temp_c float
+```python
+import tau
 
-# Ingest a run of readings as one atomic layer.
-τ: BATCH APPEND LENS temp_c { 0 60 21.4 ; 60 120 21.9 ; 120 180 22.3 }
-→ OK
+engine = tau.Tau()
+engine.create_database("fleet")
+engine.use_database("fleet")
+temp = engine.create_lens("temp_c", "float")
 
-# A recalibration says the first two minutes read 1.5 low — append a correction.
-τ: APPEND LENS temp_c 0 120 22.9
-→ OK
+temp.append_batch([(0, 60, 21.4), (60, 120, 21.9), (120, 180, 22.3)])
+temp.append(0, 120, 22.9)          # the recalibration correction
 
-τ: AT LENS temp_c 30
-→ VAL f22.9                       # newest layer wins
-
-τ: AT LENS temp_c 30 AS OF <before-fix-ts>
-→ VAL f21.4                       # what we believed before the correction
-
-τ: HISTORY LENS temp_c            # audit trail of every write
-→ LAYERS 2; 1:<ts>:0:180; 2:<ts>:0:120
+print(temp[30])                   # 22.9, the newest layer wins
+print(temp.history())             # two layers
 ```
 
-Downsample and retain with a derived rolling average and a TTL:
+Rust:
 
-```
-# 5-minute time-weighted rolling average, computed lazily on read.
-τ: DERIVE LENS temp_5m AS avg(temp_c, -300, 0)
-τ: AT LENS temp_5m 180
-→ VAL f22.5
+```rust
+use libtau::{Tau, Type, Value};
 
-# Keep only the last 24h of raw readings (seconds); older data reads as NIL.
-τ: SET TTL LENS temp_c 86400
-```
-
-Per-device data as a **multi-dimensional** lens (axis 0 = time, axis 1 = device id):
-
-```
-τ: CREATE LENS reading float AXES (time, device)
-τ: APPEND LENS reading [0 60] [1 2] 21.4, [0 60] [2 3] 24.1
-→ OK
-
-τ: AT LENS reading 30 1          # device 1 at t=30
-→ VAL f21.4
-
-τ: RANGE LENS reading 0 300 AT (2)   # sweep time for device 2 only
-→ RANGE 1; 0:60:f24.1
+let engine = Tau::in_memory();
+engine.create_database("fleet")?;
+engine.use_database("fleet")?;
+engine.create_lens("temp_c", Type::Float)?;
+engine.append_batch("temp_c", vec![
+    (0, 60, Value::Float(21.4)),
+    (60, 120, Value::Float(21.9)),
+    (120, 180, Value::Float(22.3)),
+])?;
+engine.append("temp_c", 0, 120, 22.9)?;
+let at_30 = engine.at("temp_c", 30)?;
 ```
 
----
+A rolling average and a TTL:
 
-## Observability — metrics and rollups
-
-Store a counter/gauge per series; derive SLO-style rollups; aggregate over a window.
-
-```
-τ: CREATE DATABASE o11y
-τ: CREATE LENS http_p99_ms int
-τ: CREATE LENS error_rate float
-
-τ: APPEND LENS http_p99_ms 0 60 180, 60 120 240, 120 180 210
-τ: APPEND LENS error_rate  0 60 0.002, 60 120 0.015, 120 180 0.004
-
-# Window aggregates (time-weighted where it matters).
-τ: REDUCE LENS http_p99_ms 0 180 USING max
-→ VAL i240
-τ: REDUCE LENS error_rate 0 180 USING avg
-→ VAL f0.007
-
-# A derived "burn" signal combining two series (materialised, auto-refreshed).
-τ: XDERIVE LENS burn AS error_rate + http_p99_ms OVER 0 180
-τ: RANGE LENS burn 0 180
-→ RANGE 3; 0:60:f180.002; 60:120:f240.015; 120:180:f210.004
-
-# Filter a range to just the segments breaching an SLO.
-τ: RANGE LENS http_p99_ms 0 180 WHERE http_p99_ms > 200
-→ RANGE 2; 60:120:i240; 120:180:i210
+```python
+temp_5m = engine.derive("temp_5m", tau.avg("temp_c", -300, 0))
+temp.set_ttl(86400)
 ```
 
-Late-arriving and out-of-order samples are first class — just `APPEND` them; the newest write wins
-at any overlap, and `AS OF` still reconstructs the pre-arrival view for reproducible alert
-post-mortems.
+## Observability: metrics and rollups
 
----
+Python:
 
-## Backtesting — point-in-time correctness
+```python
+engine = tau.Tau()
+p99 = engine.create_lens("http_p99_ms", "int")
+errors = engine.create_lens("error_rate", "float")
 
-Bitemporality is the backtester's dream: `AS OF` gives you exactly what was known at a past instant,
-so a strategy can never accidentally see a *restated* price (look-ahead bias).
+p99.append_batch([(0, 60, 180), (60, 120, 240), (120, 180, 210)])
+errors.append_batch([(0, 60, 0.002), (60, 120, 0.015), (120, 180, 0.004)])
 
-```
-τ: CREATE DATABASE market
-τ: CREATE LENS px float
+print(p99.max(0, 180))               # 240
+print(errors.avg(0, 180))            # time-weighted mean
 
-# Prices stream in over the day (timestamps = seconds since open).
-τ: APPEND LENS px 0 3600 100.0, 3600 7200 101.2, 7200 10800 100.8
-
-# An exchange restatement corrects the 09:00–10:00 bar the next day.
-τ: APPEND LENS px 0 3600 100.4
-→ OK
-
-# Live/current view uses the restated price…
-τ: AT LENS px 1800
-→ VAL f100.4
-
-# …but a backtest "as of" the original trade day sees the price it actually traded on.
-τ: AT LENS px 1800 AS OF <trade-day-ts>
-→ VAL f100.0
-
-τ: HISTORY LENS px            # every vintage of the series is retained
-→ LAYERS 2; 1:<ts>:0:10800; 2:<ts>:0:3600
+burn = engine.xderive("burn", errors + p99, (0, 180))   # materialised
+breaches = p99.range(0, 180, where=p99 > 200)
 ```
 
-Spreads and signals compose as derived lenses; a cross-instrument grid uses axes:
+Rust:
 
-```
-# Pair spread, re-evaluated live against the latest corrections.
-τ: CREATE LENS aapl float
-τ: CREATE LENS msft float
-τ: DERIVE LENS spread AS aapl - msft
+```rust
+use libtau::{Tau, Type, Value, lens};
 
-# Or a single grid lens keyed by (time, instrument-id).
-τ: CREATE LENS quote float AXES (time, instrument)
-τ: APPEND LENS quote [0 3600] [1 2] 100.0, [0 3600] [2 3] 250.5
-τ: RANGE LENS quote 0 3600 AT (1)     # instrument 1's tape
-→ RANGE 1; 0:3600:f100
-```
-
----
-
-## Finance — Lua triggers for rolling stats
-
-Bitemporality gives you point-in-time-correct prices. Lua triggers give you computation that fires automatically on write — Sharpe ratios, rolling stddev, position-keeping — without an external pipeline.
-
-```
-τ: CREATE DATABASE market
-τ: CREATE LENS returns float
-τ: CREATE LENS sharpe float
-
-# A 24h rolling Sharpe ratio, recomputed on every write to returns.
-τ: CREATE FUNCTION sharpe_24h ON WRITE LENS returns CAPS exec, range, clock
-AS "
-  local s, e = tau.clock_window(86400000)
-  local rows = tau.range('returns', s, e)
-  local n, sum, sum2 = 0, 0.0, 0.0
-  for _, r in ipairs(rows) do
-    n = n + 1; sum = sum + r.v; sum2 = sum2 + r.v * r.v
-  end
-  if n < 2 then return end
-  local mean = sum / n
-  local sd = math.sqrt(math.max(sum2 / n - mean * mean, 0))
-  local sh = (sd > 0) and (mean / sd) or 0.0
-  tau.exec(('APPEND LENS sharpe %d %d %f'):format(s, e, sh))
-"
-→ OK
-
-# Append a return — the trigger fires, Sharpe is appended automatically.
-τ: APPEND LENS returns 0 3600 0.0012
-→ OK
-
-τ: AT LENS sharpe 1800
-→ VAL f0.012
-
-# Correct the return — the trigger re-fires against the latest data.
-τ: APPEND LENS returns 0 3600 0.0021
-→ OK
-
-τ: AT LENS sharpe 1800
-→ VAL f0.021
-
-# What did Sharpe look like before the correction?
-τ: AT LENS sharpe 1800 AS OF <before-correction-ts>
-→ VAL f0.012
+let engine = Tau::in_memory();
+engine.create_lens("http_p99_ms", Type::Int)?;
+engine.append_batch("http_p99_ms", vec![
+    (0, 60, Value::Int(180)),
+    (60, 120, Value::Int(240)),
+])?;
+let max = engine.reduce("http_p99_ms", 0, 120, libtau::AggFunc::Max)?;
+let breaches = engine.range("http_p99_ms", 0, 120).filter(lens("http_p99_ms") > 200).collect()?;
 ```
 
-The Sharpe lens is itself bitemporal — corrections to `returns` produce new layers in `sharpe`, and `AS OF` reconstructs what the risk system believed at any past moment. See [Lua Scripting](/docs/scripting/) for the full reference.
+Late and out-of-order samples are first class. Just append them. The newest
+write wins at any overlap, and `as_of` still reconstructs the earlier view.
 
----
+## Backtesting: point-in-time correctness
+
+`as_of` gives exactly what was known at a past instant. A strategy cannot see a
+restated price.
+
+Python:
+
+```python
+engine = tau.Tau()
+px = engine.create_lens("px", "float")
+
+engine.set_fixed_clock_ms(1_000)
+px.append(0, 3600, 100.0)
+engine.set_fixed_clock_ms(2_000)
+px.append(0, 3600, 100.4)          # an exchange restatement
+
+print(px[1800])                   # 100.4, the current view
+print(px.at(1800, as_of=1_500))    # 100.0, what the strategy saw
+```
+
+Rust:
+
+```rust
+use libtau::{Tau, Type};
+
+let engine = Tau::in_memory();
+engine.create_lens("px", Type::Float)?;
+engine.clock().set_fixed_now_ms(1_000);
+engine.append("px", 0, 3600, 100.0)?;
+engine.clock().set_fixed_now_ms(2_000);
+engine.append("px", 0, 3600, 100.4)?;
+let traded_on = engine.at_as_of("px", 1800, 1_500)?;
+engine.clock().clear_fixed();
+```
+
+## Multi-dimensional lenses
+
+Axis 0 is valid time. The other axes filter.
+
+Python:
+
+```python
+engine = tau.Tau()
+quote = engine.create_lens_nd("quote", "float", ["time", "instrument", "venue"])
+quote.append_nd([
+    ([(0, 3600), (1, 2), (10, 20)], 100.0),
+    ([(0, 3600), (2, 3), (10, 20)], 250.5),
+])
+print(quote.at_nd([1800, 1, 15]))          # 100.0
+print(quote.range_nd(0, 3600, [2, 15]))    # the tape of instrument 2
+```
+
+Rust:
+
+```rust
+use libtau::{Tau, Type, Value};
+
+let engine = Tau::in_memory();
+engine.create_lens_nd("quote", Type::Float, &["time", "instrument", "venue"])?;
+engine.append_nd("quote", vec![
+    (vec![(0, 3600), (1, 2), (10, 20)], Value::Float(100.0)),
+])?;
+let price = engine.at_nd("quote", &[1800, 1, 15], None)?;
+```
+
+## Persistence across a restart
+
+```python
+engine = tau.Tau.open_wal("tau.wal")
+engine.create_lens("x", "int")
+engine.append("x", 0, 10, 42)
+del engine
+reopened = tau.Tau.open_wal("tau.wal")
+print(reopened.at("x", 5))          # 42
+```
+
+```rust
+use libtau::Tau;
+
+let engine = Tau::open_wal("tau.wal")?;
+engine.create_lens("x", libtau::Type::Int)?;
+engine.append("x", 0, 10, 42)?;
+drop(engine);
+let reopened = Tau::open_wal("tau.wal")?;
+let value = reopened.at("x", 5)?;
+```
+
+## A deterministic test with an injected fault
+
+Pin the clock and arm a WAL write failure. The failed write must leave the store
+untouched.
+
+```python
+engine = tau.Tau.open_wal("tau.wal")
+engine.set_fixed_clock_ms(1_000)
+engine.create_lens("x", "int")
+engine.arm_wal_write_failure(1)
+try:
+    engine.append("x", 0, 10, 1)
+except tau.TauError as err:
+    print("clean error:", err)
+assert engine.at("x", 5) is None
+```
+
+```rust
+use libtau::Tau;
+
+let engine = Tau::open_wal("tau.wal")?;
+engine.clock().set_fixed_now_ms(1_000);
+engine.create_lens("x", libtau::Type::Int)?;
+engine.faults().arm_wal_write_failure(1);
+let failed = engine.append("x", 0, 10, 1).is_err();
+let untouched = engine.at("x", 5)?.is_none();
+```
+
+## Backup and restore
+
+```python
+engine.backup("default", "backup.wal")
+other = tau.Tau()
+other.restore("copy", "backup.wal")
+other.use_database("copy")
+```
+
+```rust
+let engine = Tau::in_memory();
+engine.backup("default", "backup.wal")?;
+let other = Tau::new();
+other.restore("copy", "backup.wal")?;
+other.use_database("copy")?;
+```
 
 ## Cheatsheet
 
-| Goal | Statement |
-|------|-----------|
-| Record a fact over `[s, e)` | `APPEND LENS x s e v` |
-| Atomic multi-fact batch | `BATCH APPEND LENS x { s e v ; … }` |
-| Correct history (no overwrite) | `APPEND LENS x s e v'` (newest wins) |
-| Value now | `AT LENS x t` |
-| Value as-of a past write-time | `AT LENS x t AS OF ts` |
-| Segments over a window | `RANGE LENS x s e` |
-| Filtered window | `RANGE LENS x s e WHERE x > k LIMIT n` |
-| Window aggregate | `REDUCE LENS x s e USING avg` |
-| Lazy transform | `DERIVE LENS y AS <expr>` |
-| Materialised transform | `XDERIVE LENS y AS <expr> [OVER s e]` |
-| Rolling window in an expr | `avg(x, -300, 0)` |
-| Audit provenance | `HISTORY LENS x` |
-| Retention | `SET TTL LENS x secs` / `UNSET TTL LENS x` |
-| Multi-dimensional lens | `CREATE LENS g t AXES (time, k)` → `APPEND LENS g [s e] [a b] v`, `AT LENS g t k`, `RANGE LENS g s e AT (k)` |
-| Lua trigger on write | `CREATE FUNCTION f ON WRITE LENS x CAPS exec AS "…"` |
-| Scheduled function | `CREATE FUNCTION f SCHEDULE EVERY 86400 CAPS exec AS "…"` |
-| Call a function | `CALL FUNCTION f(args)` |
-| List functions | `SHOW FUNCTIONS` |
-| Import Lua from a file | `import lua f fn.lua ON WRITE LENS x CAPS exec` (tauctl) |
-| Import CSV into a lens | `import csv x data.csv [chunk]` (tauctl) |
+| Goal | Python | Rust |
+|------|--------|------|
+| Record a fact over `[s, e)` | `lens.append(s, e, v)` | `handle.append(s, e, v)?` |
+| Atomic multi-fact batch | `lens.append_batch([(s, e, v)])` | `engine.append_batch(l, taus)?` |
+| Correct history | append again | append again |
+| Value now | `lens[t]` or `lens.at(t)` | `handle.at(t)?` |
+| Value as of a past write | `lens.at(t, as_of=ts)` | `handle.at_as_of(t, ts)?` |
+| Segments over a window | `lens[s:e]` or `lens.range(s, e)` | `handle.range(s, e).collect()?` |
+| Filtered window | `lens.range(s, e, where=...)` | `engine.range(l, s, e).filter(e).collect()?` |
+| Window aggregate | `lens.reduce(s, e, "avg")` | `handle.reduce(s, e, AggFunc::Avg)?` |
+| Lazy transform | `engine.derive(n, expr)` | `engine.derive(n, expr, None)?` |
+| Materialised transform | `engine.xderive(n, expr)` | `engine.xderive(n, expr, None)?` |
+| Rolling window | `tau.avg(l, -300, 0)` | `libtau::avg(l, -300, 0)` |
+| Audit provenance | `lens.history()` | `handle.history(None)?` |
+| Retention | `lens.set_ttl(secs)` | `engine.set_ttl(l, secs)?` |
+| Multi-dimensional lens | `create_lens_nd(...)` | `create_lens_nd(..., &axes)?` |
+| Transactions | `with engine.transaction():` | `engine.transaction(|e| ...)?` |

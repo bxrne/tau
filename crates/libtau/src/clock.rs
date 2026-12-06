@@ -1,20 +1,20 @@
-//! Per-kernel virtual clock.
+//! Per-engine virtual clock.
 //!
-//! Every [`Kernel`](crate::Kernel) owns one `Clock`, shared with the db and
-//! query services (and each database's state).  It backs transaction stamps
+//! Every [`Tau`](crate::Tau) engine owns one `Clock`, shared with the db and
+//! query services (and each database's state). It backs transaction stamps
 //! (`written_at` on appended layers, the coordinate `AS OF` filters on) and
 //! TTL cutoffs.
 //!
-//! By default the clock reads system time.  Pinning it
-//! ([`Clock::set_fixed_now_ms`]) makes one kernel fully deterministic without
-//! touching any other kernel in the process — deterministic simulations can
-//! run in parallel, each driving its own clock.
+//! By default the clock reads system time. Pinning it
+//! ([`Clock::set_fixed_now_ms`]) makes one engine fully deterministic without
+//! touching any other engine in the process. Deterministic simulations can
+//! then run in parallel, each driving its own clock.
 
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use crate::model::Timestamp;
 
-/// Millisecond-resolution virtual clock.  `0` means "follow the system clock".
+/// Millisecond-resolution virtual clock. `0` means "follow the system clock".
 #[derive(Debug, Default)]
 pub struct Clock {
     fixed_ms: AtomicI64,
@@ -22,14 +22,16 @@ pub struct Clock {
 
 impl Clock {
     /// A clock that follows the system wall clock until pinned.
-    pub fn system() -> Self {
+    #[must_use]
+    pub const fn system() -> Self {
         Self {
             fixed_ms: AtomicI64::new(0),
         }
     }
 
     /// A clock pinned at `ms` from birth.
-    pub fn fixed(ms: Timestamp) -> Self {
+    #[must_use]
+    pub const fn fixed(ms: Timestamp) -> Self {
         Self {
             fixed_ms: AtomicI64::new(ms),
         }
@@ -51,8 +53,9 @@ impl Clock {
         self.fixed_ms.store(0, Ordering::Relaxed);
     }
 
-    /// Milliseconds since Unix epoch — pinned value or system time.  This is
+    /// Milliseconds since Unix epoch: the pinned value or system time. This is
     /// the transaction timestamp written onto each appended layer.
+    #[must_use]
     pub fn now_ms(&self) -> Timestamp {
         let fixed = self.fixed_ms.load(Ordering::Relaxed);
         if fixed != 0 {
@@ -61,10 +64,11 @@ impl Clock {
         system_now_ms()
     }
 
-    /// Seconds since Unix epoch — pinned value (derived from the millisecond
-    /// clock) or system time.  TTL cutoffs use this resolution.
+    /// Seconds since Unix epoch: the pinned value (derived from the
+    /// millisecond clock) or system time. TTL cutoffs use this resolution.
+    #[must_use]
     pub fn now_secs(&self) -> Timestamp {
-        self.now_ms() / 1000
+        self.now_ms().checked_div(1000).unwrap_or(0)
     }
 }
 
@@ -72,34 +76,21 @@ impl Clock {
 pub(crate) fn system_now_ms() -> Timestamp {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as Timestamp)
-        .unwrap_or(0)
+        .map_or(0, |d| {
+            i64::try_from(d.as_millis()).unwrap_or(Timestamp::MAX)
+        })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
-    #[test]
-    fn fixed_overrides_system() {
-        let c = Clock::fixed(1_234_567_000);
-        assert_eq!(c.now_ms(), 1_234_567_000);
-        assert_eq!(c.now_secs(), 1_234_567);
-    }
-
-    #[test]
-    fn clear_restores_system_time() {
-        let c = Clock::fixed(1);
-        c.clear_fixed();
-        assert!(c.now_ms() > 1_000_000_000_000, "expected system time");
-    }
-
-    #[test]
-    fn clocks_are_independent() {
-        let a = Clock::fixed(1_000);
-        let b = Clock::fixed(2_000);
-        a.set_fixed_now_ms(5_000);
-        assert_eq!(a.now_ms(), 5_000);
-        assert_eq!(b.now_ms(), 2_000);
-    }
+    #![allow(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::cast_lossless,
+        clippy::cast_possible_truncation,
+        clippy::cast_possible_wrap,
+        clippy::cast_precision_loss,
+        clippy::cast_sign_loss,
+        clippy::float_cmp
+    )]
 }

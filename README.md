@@ -1,57 +1,78 @@
 # Tau
 
-## What it is
+Tau is an embeddable bitemporal time-series engine for Rust and Python. Every
+fact keeps two times: the valid time when it was true, and the transaction time
+when Tau learned it. A correction is a new append. Tau never overwrites data.
+A query can replay exactly what the engine believed at any past moment.
 
-A bitemporal time series database. Corrections, restatements and out-of-order arrivals are first class: every append is an immutable layer, the newest layer wins at query time, and old values are never overwritten. Compaction collapses layers into a canonical form with every query result preserved exactly — an invariant checked by property-based tests and deterministic simulation testing on every build.
+The engine is one crate, `libtau`. The Python module `tau` (in `crates/pytau`)
+wraps it. There is no server and no query language. You call typed functions.
 
-The engine is a syscall-routing microkernel (`libtau`): embed it in a Rust process, or run the standalone TCP server with the `tauctl` interactive client — same engine either way. Queries use TauQL, a small line-oriented query language.
+## Key features
 
-Full documentation, tutorial, and TauQL reference: [tau.bxrne.com](https://tau.bxrne.com)
+- **Bitemporal:** valid time plus transaction time. Query data as of any point in time.
+- **Corrections are appends:** the newest layer wins, and the old belief stays queryable.
+- **Composable lenses:** base lenses store data, derived lenses evaluate lazily, materialised lenses refresh on write.
+- **Embeddable:** zero runtime dependencies in the default Rust build.
+- **Multi-dimensional:** a lens can have several axes, with valid time as axis 0.
+- **Verified:** Verus proofs and Hegel property tests enforce the core invariants.
 
-## Using it
+## Python quick start
 
-```bash
-# Release binaries (Linux x86_64)
-curl -fsSL https://github.com/bxrne/tau/releases/latest/download/tau-x86_64-linux -o tau
-chmod +x tau && sudo mv tau /usr/local/bin/
-curl -fsSL https://github.com/bxrne/tau/releases/latest/download/tauctl-x86_64-linux -o tauctl
-chmod +x tauctl && sudo mv tauctl /usr/local/bin/
+```python
+import tau
 
-# From source / Docker
-cargo install --git https://github.com/bxrne/tau tau tauctl
-docker run -p 7070:7070 ghcr.io/bxrne/tau:latest
+engine = tau.Tau()                 # in-memory engine with a default database
+temp = engine.create_lens("temp", "float")
+temp.append(0, 3600, 18.5)
 
-tau        # in-memory server on 127.0.0.1:7070, no config needed
-tauctl     # interactive client
+print(temp.at(1800))                # 18.5
+print(temp.range(0, 3600))          # [(0, 3600, 18.5)]
+
+temp.append(0, 3600, 20.0)          # a correction
+print(temp.at(1800))                # 20.0
+print(temp.at(1800, as_of=1))       # the earlier belief, when as_of is before both writes
 ```
 
-```
-τ connect demo 127.0.0.1:7070
-τ CREATE DATABASE sensors
-τ CREATE LENS temperature float
-τ APPEND LENS temperature 0 3600 18.5
-τ AT LENS temperature 1800
-VAL f18.5
+## Rust quick start
 
-τ APPEND LENS temperature 0 3600 20.0   # correction: new layer over same range
-τ AT LENS temperature 1800
-VAL f20                                  # newest layer wins; prior value preserved
+```rust
+use libtau::{Tau, Type};
 
-τ DERIVE LENS fahrenheit AS temperature * 1.8 + 32        # lazy, recomputed per query
-τ XDERIVE LENS fahrenheit_mat AS temperature * 1.8 + 32   # materialised, auto-refreshes
+let engine = Tau::in_memory();
+let temp = engine.create_lens("temp", Type::Float)?;
+temp.append(0, 3600, 18.5)?;
+let value = temp.at(1800)?;
 ```
 
-Casing carries meaning: **TauQL keywords are UPPERCASE** (`CREATE`, `APPEND`, `AT`, …); **`tauctl` meta-commands are lowercase** (`connect`, `use`, `load`). So `use` switches the client connection, `USE` switches the server database.
+## Development
 
-The server takes a TOML config (`tau --config my.toml`) covering the storage backend, WAL, TLS, auth, metrics, and limits; a production example lives at [container/tau-config.toml](container/tau-config.toml) and the Docker stack reads secrets (like the optional `TAU_ENCRYPTION_KEY` for AES-256-GCM at-rest encryption) from `.env`. See the [tutorial](https://tau.bxrne.com/docs/tutorial/), [TauQL reference](https://tau.bxrne.com/docs/tauql/), and [configuration](https://tau.bxrne.com/docs/configuration/) docs.
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo nextest run --workspace          # or: cargo test --workspace
+verus --crate-type=lib crates/libtau/src/verus.rs
 
-## Developing
-
-```bash
-cargo fmt --check
-cargo clippy --all-targets --all-features -- -D warnings
-cargo nextest run --release
-cargo run --release --bin dstest -- --seed 42  # container chaos testing (dst/README.md)
+cd crates/pytau
+uv sync && uv run maturin develop
+uv run --no-sync pytest
+uv run ruff check . && uv run ty check
 ```
 
-The workspace layout and per-crate details are in [crates/README.md](crates/README.md); architecture rationale is in [how it works](https://tau.bxrne.com/docs/how-it-works/). Container chaos testing scripts are in [dst/](dst/). Licensed under [Apache 2.0](LICENSE).
+## Cargo features
+
+`libtau` has two optional features:
+
+- `jemalloc`: registers `tikv-jemallocator` as the global allocator. It is not available on MSVC targets.
+- `verus`: compiles the formal verification module `src/verus.rs` with its `vstd` dependency.
+
+## Docs
+
+- [Overview](https://tau.bxrne.com/docs/overview/)
+- [How it works](https://tau.bxrne.com/docs/how-it-works/)
+- [Python bindings](https://tau.bxrne.com/docs/pytau/)
+- [Verification and testing](https://tau.bxrne.com/docs/testing/)
+
+## License
+
+Apache-2.0.

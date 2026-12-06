@@ -5,14 +5,13 @@
 /coverage.xml
 .env
 **/.env
-crates/fuzztau/artifacts
-crates/fuzztau/corpus
+crates/pytau/examples/durable-data
 
 /target
-/crates/fuzztau/target
 /demo
 /sample_data
 .wrangler/cache/pages.json
 .wrangler/cache/wrangler-account.json
 docs/.wrangler/cache/pages.json
 docs/.wrangler/cache/wrangler-account.json
+**/.hypothesis

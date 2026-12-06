@@ -1,0 +1,186 @@
++++
+title = "Python Bindings (tau)"
+date = 2026-12-06
+template = "page.html"
++++
+
+`tau` embeds Tau in Python. You run Tau inside another project, with no
+separate server. The module is a typed wrapper over `libtau`, written with
+PyO3 and built with maturin.
+
+## Install
+
+Use [`uv`](https://docs.astral.sh/uv/).
+
+```sh
+uv venv
+uv pip install tau
+```
+
+To install from a built wheel:
+
+```sh
+uv pip install dist/tau-*.whl
+```
+
+`tau` is not yet published to PyPI. Build the wheel first.
+
+## Build from source
+
+`tau` uses the [`maturin`](https://www.maturin.rs/) backend. Run this in
+`crates/pytau`:
+
+```sh
+uv sync
+uv run maturin develop
+```
+
+`pyproject.toml` sets `module-name = "tau"`. The `extension-module` feature is
+on for wheels and off for `cargo` checks. After `maturin develop`, add
+`--no-sync` to `uv run` so that uv does not replace the built extension.
+
+## Quick start
+
+```python
+import tau
+
+engine = tau.Tau()                 # in-memory engine with a default database
+temp = engine.create_lens("temp", "float")
+temp.append(0, 3600, 18.5)
+
+print(temp.at(1800))                # 18.5
+print(temp[1800])                  # 18.5
+print(temp[0:3600])                # [(0, 3600, 18.5)]
+
+fahrenheit = engine.derive("fahrenheit", temp * 1.8 + 32.0)
+print(fahrenheit.at(1800))         # 65.3
+```
+
+## Engines
+
+| Constructor | Backing |
+|-------------|---------|
+| `Tau(compact_threshold=8)` | In memory, with a `default` database |
+| `Tau.open_wal(path, compact_threshold=8)` | In memory plus one WAL file |
+| `Tau.open_disk(dir, compact_threshold=8, wal_fsync_each=True, wal_max_bytes=None)` | SSTable runs plus a per-database WAL |
+
+`with_wal(path)` and `with_disk_backend(dir)` are aliases of the last two.
+
+`Tau` is a context manager. `with tau.Tau() as engine:` flushes the WAL on exit.
+
+Properties: `active`, `databases`, `lenses`, `is_in_transaction`.
+
+## Lenses
+
+A `Lens` is a handle to one named lens.
+
+```python
+temp = engine.create_lens("temp", "float")        # base
+grid = engine.create_lens_nd("grid", "int", ["time", "device"])
+f = engine.derive("f", temp * 1.8 + 32.0)          # lazy
+m = engine.xderive("m", temp * 2, (0, 100))        # materialised
+same = engine["temp"]                             # by name
+```
+
+Lens methods: `name`, `expr`, `append`, `append_batch`, `append_nd`,
+`copy_csv`, `at`, `at_nd`, `range`, `range_nd`, `reduce`, `min`, `max`, `avg`,
+`sum`, `count`, `history`, `set_ttl`, `unset_ttl`, `set_compact`,
+`unset_compact`, `drop`.
+
+- `lens[t]` is `lens.at(t)`.
+- `lens[a:b]` is `lens.range(a, b)`.
+
+## Values and types
+
+A value is `int`, `float`, `str`, `bool` or `None`. A base lens declares one
+type: `"int"`, `"float"`, `"str"` or `"bool"`. `None` is accepted by every
+type. `bool` is checked before `int`, because Python `bool` is a subclass of
+`int`.
+
+## Reads
+
+```python
+temp.at(1800)                         # value, or None
+temp.at(1800, as_of=1_700_000_000_000)
+temp.at(1800, layer_id=1)
+temp.at_nd([1800, 2], as_of=None)
+temp.range(0, 3600)                    # [(start, end, value), ...]
+temp.range(0, 3600, where=temp > 18, limit=10, offset=0)
+temp.reduce(0, 3600, "avg")            # "min" "max" "avg" "sum" "count"
+temp.history()                        # [LayerInfo, ...]
+```
+
+`LayerInfo` has `id`, `written_at`, `min_start`, `max_end` and `tau_count`.
+
+## Writes
+
+```python
+temp.append(0, 3600, 18.5)
+temp.append_batch([(0, 3600, 18.5), (3600, 7200, 21.0)])
+grid.append_nd([([(0, 100), (0, 10)], 1.0)])
+temp.copy_csv("readings.csv")
+```
+
+A batch is one atomic layer. The intervals must not overlap, and each must
+have `start < end`. A violation writes nothing.
+
+## Expressions
+
+`Expr` is a tree. `Lens` and `Expr` accept the operators `+ - * / %`, the
+comparisons `== != < <= > >=`, the logical `&` and `|`, and unary `-` and `~`.
+A number or string on either side becomes a literal.
+
+```python
+fahrenheit = temp * 1.8 + 32.0
+hot = temp > 25.0
+window = tau.avg("temp", -600, 0)
+both = (temp > 20.0) & (temp < 30.0)
+```
+
+Module functions: `tau.lens(name)`, `tau.lit(value)`, `tau.min`, `tau.max`,
+`tau.avg`, `tau.sum`, `tau.count`. Each aggregate takes
+`(lens, rel_start, rel_end)` and covers `[t + rel_start, t + rel_end)`.
+
+## Transactions
+
+```python
+with engine.transaction():
+    temp.append(0, 10, 1.0)
+    temp.append(10, 20, 2.0)
+# committed; an exception inside the block rolls back
+```
+
+You can also call `begin`, `commit` and `rollback` directly.
+
+## Persistence
+
+`Tau.open_wal` keeps one `default` database in memory and makes it durable
+through one WAL file. `Tau.open_disk` gives each database a manifest, run files
+and a WAL under one directory. `backup(db_name, path)` writes a database to a
+WAL file, and `restore(db_name, path)` reads it back.
+
+## Deterministic clock and fault injection
+
+```python
+engine.set_fixed_clock_ms(1_000)       # pin time
+engine.now_ms()
+engine.set_fixed_clock_ms(None)        # back to the system clock
+
+engine.arm_wal_write_failure(1)        # the next WAL write fails
+engine.disarm_faults()
+```
+
+## Errors
+
+- `tau.TauError`: a statement error (unknown lens, type mismatch, invalid range, ...). Its message names the cause.
+- `OSError`: a storage or file error.
+- `ValueError` or `TypeError`: a bad argument from Python.
+
+## Type stubs and checkers
+
+The wheel ships `tau.pyi`. Check the package with:
+
+```sh
+uv run ruff check .
+uv run ty check
+```
