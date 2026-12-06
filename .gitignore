@@ -17,3 +17,4 @@ crates/pytau/examples/durable-data
 .wrangler/cache/wrangler-account.json
 docs/.wrangler/cache/pages.json
 docs/.wrangler/cache/wrangler-account.json
+**/.hypothesis

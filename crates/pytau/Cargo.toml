@@ -8,11 +8,19 @@ description.workspace = true
 [lib]
 name = "tau"
 crate-type = ["cdylib", "rlib"]
+# The tests of the bindings are Python tests in tests/. There is no Rust test
+# harness to link against libpython.
+test = false
 
 [features]
-default = []
+# jemalloc is the default allocator for the Python extension on Unix.
+default = ["jemalloc"]
 extension-module = ["pyo3/extension-module"]
+jemalloc = ["libtau/jemalloc"]
 
 [dependencies]
 libtau = { workspace = true }
-pyo3 = { version = "0.30.1" }
+pyo3 = { version = "0.30.1", features = ["multiple-pymethods"] }
+
+[lints]
+workspace = true

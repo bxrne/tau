@@ -41,5 +41,5 @@ try:
 except tau.TauError as err:
     print("TauError:", err)
 
-print("SHOW DATABASES:", kernel.databases())
-print("SHOW LENSES:", kernel.lenses())
+print("databases:", kernel.databases)
+print("lenses:", kernel.lenses)
