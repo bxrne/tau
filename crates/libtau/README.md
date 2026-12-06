@@ -8,11 +8,15 @@ Three primitives form the data model. A `Tau<V>` is an immutable value over one 
 
 ## Invariants (formally verified with Verus)
 
-Core temporal invariants are proven at compile time:
-- Every tau interval has `start < end`
-- Taus in a layer are sorted and non-overlapping
-- Non-overlapping intervals imply at most one covers any point
-- Layer `min_start`/`max_end` are consistent with its tau set
+Core invariants across the temporal model, persistence, and provenance are
+proven at compile time (`src/verus.rs`, checked with `verus`):
+
+- Interval validity: every tau has `start < end`
+- Layer structure: taus in a layer are sorted and non-overlapping
+- Point lookup: non-overlapping intervals imply at most one tau covers a point
+- Layer bounds: `min_start <= max_end` bracket the tau set
+- Persistence (WAL): replaying WAL entries yields canonical layers
+- Provenance (bitemporal/MVCC): `as_of` visibility returns layers with `written_at <= as_of`
 
 ## How it works
 

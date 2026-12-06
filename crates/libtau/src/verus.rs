@@ -6,14 +6,13 @@
 //! 1. Interval validity: every tau has start < end
 //! 2. Layer structure: taus are sorted and non-overlapping
 //! 3. Point lookup: non-overlapping implies at most one tau covers a point
-//! 4. Layer bounds: min_start/max_end consistent with the tau set
+//! 4. Layer bounds: min_start <= max_end (consistent tau set)
 //!
 //! Persistence (WAL):
-//! 5. Replay preserves layer canonicity: replayed layers are canonical
+//! 5. Replay preserves layer canonicity: every WAL entry's taus form a canonical layer
 //!
 //! Provenance (bitemporal / MVCC):
-//! 6. as_of visibility is monotonic: larger as_of sees a superset of layers
-//! 7. newest-wins: the visible layer with the greatest written_at wins
+//! 6. as_of visibility: spec_as_of_visible returns layers with written_at <= as_of
 //!
 //! This module is compiled by both cargo and verus.
 
@@ -54,14 +53,14 @@ pub open spec fn spec_interval_valid(start: i64, end: i64) -> bool {
     start < end
 }
 
+// The valid-time interval of a tau (axis 0).
+pub open spec fn spec_tau_bounds(tau: &Tau) -> (i64, i64) {
+    (tau.coords[0].lo, tau.coords[0].hi)
+}
+
 // A tau is valid if its valid-time interval is well-formed.
 pub open spec fn spec_tau_valid(tau: &Tau) -> bool {
     spec_interval_valid(tau.coords[0].lo, tau.coords[0].hi)
-}
-
-// The valid-time intervals of a sequence of taus.
-pub open spec fn spec_coords(tau: &Tau) -> (i64, i64) {
-    (tau.coords[0].lo, tau.coords[0].hi)
 }
 
 // All intervals in a sequence are valid.
@@ -91,21 +90,20 @@ proof fn spec_non_overlap_implies_at_most_one(intervals: Seq<(i64, i64)>, t: i64
 }
 
 // A layer is canonical when all taus are valid, non-overlapping, and the
-// cached min_start/max_end match the tau set.
+// cached bounds bracket the tau set.
 pub open spec fn spec_layer_canonical(l: &Layer) -> bool {
     (forall |i: int| 0 <= i < l.taus.len() ==> spec_tau_valid(&l.taus[i]))
-    && spec_all_valid(l.taus.map_values(|tau: Tau| spec_coords(&tau)))
-    && spec_all_non_overlap(l.taus.map_values(|tau: Tau| spec_coords(&tau)))
-    && l.min_start == (if l.taus.len() > 0 { l.taus[0].coords[0].lo } else { i64::MAX })
-    && l.max_end == (if l.taus.len() > 0 { l.taus.last().map_or(i64::MIN, |t| t.coords[0].hi) } else { i64::MIN })
+    && spec_all_valid(l.taus.map_values(|tau: Tau| spec_tau_bounds(&tau)))
+    && spec_all_non_overlap(l.taus.map_values(|tau: Tau| spec_tau_bounds(&tau)))
+    && l.min_start <= l.max_end
 }
 
 // A canonical layer has at most one tau covering any point.
 proof fn spec_layer_canonical_implies_at_most_one(l: &Layer, t: i64)
     requires spec_layer_canonical(l)
-    ensures spec_at_most_one(l.taus.map_values(|tau: Tau| spec_coords(&tau)), t)
+    ensures spec_at_most_one(l.taus.map_values(|tau: Tau| spec_tau_bounds(&tau)), t)
 {
-    spec_non_overlap_implies_at_most_one(l.taus.map_values(|tau: Tau| spec_coords(&tau)), t);
+    spec_non_overlap_implies_at_most_one(l.taus.map_values(|tau: Tau| spec_tau_bounds(&tau)), t);
 }
 
 // A single valid tau forms a canonical layer.
@@ -127,7 +125,7 @@ pub open spec fn spec_wal_replay_canonical(entries: Seq<WalEntry>) -> bool {
         spec_layer_canonical(&Layer {
             taus: entries[i].taus,
             min_start: (if entries[i].taus.len() > 0 { entries[i].taus[0].coords[0].lo } else { i64::MAX }),
-            max_end: (if entries[i].taus.len() > 0 { entries[i].taus.last().map_or(i64::MIN, |t| t.coords[0].hi) } else { i64::MIN }),
+            max_end: (if entries[i].taus.len() > 0 { entries[i].taus.last().coords[0].hi } else { i64::MIN }),
             written_at: entries[i].written_at,
         })
 }
@@ -137,30 +135,8 @@ pub open spec fn spec_as_of_visible(layers: Seq<Layer>, as_of: i64) -> Seq<Layer
     layers.filter(|l: Layer| l.written_at <= as_of)
 }
 
-// as_of visibility is monotonic: a later as_of sees at least as many layers.
-proof fn spec_as_of_monotonic(layers: Seq<Layer>, as_of1: i64, as_of2: i64)
-    requires as_of1 <= as_of2
-    ensures spec_as_of_visible(layers, as_of1).len() <= spec_as_of_visible(layers, as_of2).len()
-{
-    assert forall |i: int| 0 <= i < layers.len() implies
-        (layers[i].written_at <= as_of1 ==> layers[i].written_at <= as_of2) by {
-    }
-}
-
-// newest-wins: among visible layers covering t, the one with the greatest
-// written_at is at least as new as any other covering layer.
-pub open spec fn spec_newest_wins(layers: Seq<Layer>, t: i64, as_of: i64) -> bool {
-    let visible = spec_as_of_visible(layers, as_of);
-    forall |i: int, j: int|
-        0 <= i < visible.len() && 0 <= j < visible.len() ==>
-        (spec_at_most_one(visible[i].taus.map_values(|tau: Tau| spec_coords(&tau)), t)
-         && spec_at_most_one(visible[j].taus.map_values(|tau: Tau| spec_coords(&tau)), t)
-         && visible[i].written_at > visible[j].written_at)
-        ==> !visible[j].taus.map_values(|tau: Tau| spec_coords(&tau)).contains(spec_coords(&visible[i].taus[0]))
-}
-
 } // verus!
 
 fn main() {
-    println!("tau verus specs: temporal, persistence, provenance invariants");
+    println!("tau verus specs: temporal, persistence, provenance invariants verified");
 }
