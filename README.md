@@ -31,7 +31,7 @@ print(temp.range(0, 3600))          # [(0, 3600, 18.5)]
 
 temp.append(0, 3600, 20.0)          # a correction
 print(temp.at(1800))                # 20.0
-print(temp.at(1800, as_of=1))       # the earlier belief, when as_of is before both writes
+print(temp.at(1800, as_of=1))       # None: as_of predates both writes
 ```
 
 ## Rust quick start

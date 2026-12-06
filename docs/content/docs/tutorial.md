@@ -34,7 +34,7 @@ let temp = engine.create_lens("temperature", Type::Float)?;
 ```
 
 `Tau()` creates an in-memory engine with a `default` database. The lens is a
-`BaseLens`: it accepts writes.
+base handle: it accepts writes.
 
 ## Step 2: record the original readings
 
@@ -132,18 +132,18 @@ Python:
 fahrenheit = engine.derive("fahrenheit", temp * 9.0 / 5.0 + 32.0)
 print(fahrenheit.at(1800))    # 68.0
 
-smooth = engine.xderive("temp_smooth", tau.avg("temperature", -600, 0), (0, 7200))
+smooth = engine.xderive("temp_smooth", temp.avg_over(-600, 0), (0, 7200))
 print(smooth.at(3000))
 ```
 
 Rust:
 
 ```rust
-use libtau::{Tau, Type, lens, avg};
+use libtau::{Tau, Type};
 let engine = Tau::in_memory();
 let temp = engine.create_lens("temperature", Type::Float)?;
-let fahrenheit = engine.derive("fahrenheit", lens("temperature") * 9.0 / 5.0 + 32.0, None)?;
-let smooth = engine.xderive("temp_smooth", avg("temperature", -600, 0), Some((0, 7200)))?;
+let fahrenheit = engine.derive("fahrenheit", temp.expr() * 9.0 / 5.0 + 32.0, None)?;
+let smooth = engine.xderive("temp_smooth", temp.avg_over(-600, 0), Some((0, 7200)))?;
 ```
 
 A derived lens is lazy. Every query re-evaluates it against the latest
@@ -166,9 +166,9 @@ Rust:
 use libtau::{Tau, Type};
 let engine = Tau::in_memory();
 let temp = engine.create_lens("temperature", Type::Float)?;
-engine.transaction(|e| {
-    e.append("temperature", 0, 1800, 20.1)?;
-    e.append("temperature", 1800, 3600, 19.9)
+engine.transaction(|_| {
+    temp.append(0, 1800, 20.1)?;
+    temp.append(1800, 3600, 19.9)
 })?;
 ```
 
@@ -196,11 +196,11 @@ from pathlib import Path
 with tempfile.TemporaryDirectory() as tmp:
     path = str(Path(tmp) / "tau.wal")
     engine = tau.Tau.open_wal(path)
-    engine.create_lens("x", "int")
-    engine.append("x", 0, 10, 42)
-    del engine
+    x = engine.create_lens("x", "int")
+    x.append(0, 10, 42)
+    del x, engine
     reopened = tau.Tau.open_wal(path)
-    print(reopened.at("x", 5))    # 42
+    print(reopened.lens("x").at(5))    # 42
 ```
 
 Rust:
@@ -209,11 +209,10 @@ Rust:
 use libtau::Tau;
 let path = std::env::temp_dir().join("tau-tutorial.wal");
 let engine = Tau::open_wal(&path)?;
-engine.create_lens("x", libtau::Type::Int)?;
-engine.append("x", 0, 10, 42)?;
+engine.create_lens("x", libtau::Type::Int)?.append(0, 10, 42)?;
 drop(engine);
 let reopened = Tau::open_wal(&path)?;
-let value = reopened.at("x", 5)?;
+let value = reopened.lens("x").at(5)?;
 ```
 
 The WAL replays on open, so the data survives a restart.

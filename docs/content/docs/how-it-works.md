@@ -73,15 +73,17 @@ mixed arity and boxes that intersect on every axis.
 
 ### Lens handles
 
-The engine returns typed handles:
+The engine returns one handle type, `Lens`:
 
 | Method | Handle | Can write |
 |--------|--------|-----------|
-| `create_lens`, `create_lens_nd` | `BaseLens` | yes |
-| `derive` | `DerivedLens` | no |
-| `xderive` | `MaterialisedLens` | no |
+| `create_lens`, `create_lens_nd` | `Lens` | yes |
+| `derive` | `Lens` | no |
+| `xderive` | `Lens` | no |
 
-Only a `BaseLens` has `append`. The type system enforces this at compile time.
+Only a base lens accepts a write. A write through a derived or materialised
+handle returns an error at runtime (`UnknownLens`, or `MaterialisedLens` for a
+materialised lens).
 
 ## Storage
 

@@ -42,21 +42,26 @@ use libtau::{Tau, Type, Value};
 let engine = Tau::in_memory();
 engine.create_database("fleet")?;
 engine.use_database("fleet")?;
-engine.create_lens("temp_c", Type::Float)?;
-engine.append_batch("temp_c", vec![
+let temp = engine.create_lens("temp_c", Type::Float)?;
+temp.append_batch(vec![
     (0, 60, Value::Float(21.4)),
     (60, 120, Value::Float(21.9)),
     (120, 180, Value::Float(22.3)),
 ])?;
-engine.append("temp_c", 0, 120, 22.9)?;
-let at_30 = engine.at("temp_c", 30)?;
+temp.append(0, 120, 22.9)?;
+let at_30 = temp.at(30)?;
 ```
 
 A rolling average and a TTL:
 
 ```python
-temp_5m = engine.derive("temp_5m", tau.avg("temp_c", -300, 0))
+temp_5m = engine.derive("temp_5m", temp.avg_over(-300, 0))
 temp.set_ttl(86400)
+```
+
+```rust
+let temp_5m = engine.derive("temp_5m", temp.avg_over(-300, 0), None)?;
+temp.set_ttl(86400)?;
 ```
 
 ## Observability: metrics and rollups
@@ -81,16 +86,16 @@ breaches = p99.range(0, 180, where=p99 > 200)
 Rust:
 
 ```rust
-use libtau::{Tau, Type, Value, lens};
+use libtau::{Tau, Type, Value};
 
 let engine = Tau::in_memory();
-engine.create_lens("http_p99_ms", Type::Int)?;
-engine.append_batch("http_p99_ms", vec![
+let p99 = engine.create_lens("http_p99_ms", Type::Int)?;
+p99.append_batch(vec![
     (0, 60, Value::Int(180)),
     (60, 120, Value::Int(240)),
 ])?;
-let max = engine.reduce("http_p99_ms", 0, 120, libtau::AggFunc::Max)?;
-let breaches = engine.range("http_p99_ms", 0, 120).filter(lens("http_p99_ms") > 200).collect()?;
+let max = p99.max(0, 120)?;
+let breaches = p99.range(0, 120).filter(p99.expr() > 200).collect()?;
 ```
 
 Late and out-of-order samples are first class. Just append them. The newest
@@ -122,12 +127,12 @@ Rust:
 use libtau::{Tau, Type};
 
 let engine = Tau::in_memory();
-engine.create_lens("px", Type::Float)?;
+let px = engine.create_lens("px", Type::Float)?;
 engine.clock().set_fixed_now_ms(1_000);
-engine.append("px", 0, 3600, 100.0)?;
+px.append(0, 3600, 100.0)?;
 engine.clock().set_fixed_now_ms(2_000);
-engine.append("px", 0, 3600, 100.4)?;
-let traded_on = engine.at_as_of("px", 1800, 1_500)?;
+px.append(0, 3600, 100.4)?;
+let traded_on = px.at_as_of(1800, 1_500)?;
 engine.clock().clear_fixed();
 ```
 
@@ -154,33 +159,32 @@ Rust:
 use libtau::{Tau, Type, Value};
 
 let engine = Tau::in_memory();
-engine.create_lens_nd("quote", Type::Float, &["time", "instrument", "venue"])?;
-engine.append_nd("quote", vec![
+let quote = engine.create_lens_nd("quote", Type::Float, &["time", "instrument", "venue"])?;
+quote.append_nd(vec![
     (vec![(0, 3600), (1, 2), (10, 20)], Value::Float(100.0)),
 ])?;
-let price = engine.at_nd("quote", &[1800, 1, 15], None)?;
+let price = quote.at_nd(&[1800, 1, 15], None)?;
 ```
 
 ## Persistence across a restart
 
 ```python
 engine = tau.Tau.open_wal("tau.wal")
-engine.create_lens("x", "int")
-engine.append("x", 0, 10, 42)
-del engine
+x = engine.create_lens("x", "int")
+x.append(0, 10, 42)
+del x, engine
 reopened = tau.Tau.open_wal("tau.wal")
-print(reopened.at("x", 5))          # 42
+print(reopened.lens("x").at(5))          # 42
 ```
 
 ```rust
 use libtau::Tau;
 
 let engine = Tau::open_wal("tau.wal")?;
-engine.create_lens("x", libtau::Type::Int)?;
-engine.append("x", 0, 10, 42)?;
+engine.create_lens("x", libtau::Type::Int)?.append(0, 10, 42)?;
 drop(engine);
 let reopened = Tau::open_wal("tau.wal")?;
-let value = reopened.at("x", 5)?;
+let value = reopened.lens("x").at(5)?;
 ```
 
 ## A deterministic test with an injected fault
@@ -191,13 +195,13 @@ untouched.
 ```python
 engine = tau.Tau.open_wal("tau.wal")
 engine.set_fixed_clock_ms(1_000)
-engine.create_lens("x", "int")
+x = engine.create_lens("x", "int")
 engine.arm_wal_write_failure(1)
 try:
-    engine.append("x", 0, 10, 1)
+    x.append(0, 10, 1)
 except tau.TauError as err:
     print("clean error:", err)
-assert engine.at("x", 5) is None
+assert x.at(5) is None
 ```
 
 ```rust
@@ -205,10 +209,10 @@ use libtau::Tau;
 
 let engine = Tau::open_wal("tau.wal")?;
 engine.clock().set_fixed_now_ms(1_000);
-engine.create_lens("x", libtau::Type::Int)?;
+let x = engine.create_lens("x", libtau::Type::Int)?;
 engine.faults().arm_wal_write_failure(1);
-let failed = engine.append("x", 0, 10, 1).is_err();
-let untouched = engine.at("x", 5)?.is_none();
+let failed = x.append(0, 10, 1).is_err();
+let untouched = x.at(5)?.is_none();
 ```
 
 ## Backup and restore
@@ -233,17 +237,17 @@ other.use_database("copy")?;
 | Goal | Python | Rust |
 |------|--------|------|
 | Record a fact over `[s, e)` | `lens.append(s, e, v)` | `handle.append(s, e, v)?` |
-| Atomic multi-fact batch | `lens.append_batch([(s, e, v)])` | `engine.append_batch(l, taus)?` |
+| Atomic multi-fact batch | `lens.append_batch([(s, e, v)])` | `handle.append_batch(taus)?` |
 | Correct history | append again | append again |
 | Value now | `lens[t]` or `lens.at(t)` | `handle.at(t)?` |
 | Value as of a past write | `lens.at(t, as_of=ts)` | `handle.at_as_of(t, ts)?` |
 | Segments over a window | `lens[s:e]` or `lens.range(s, e)` | `handle.range(s, e).collect()?` |
-| Filtered window | `lens.range(s, e, where=...)` | `engine.range(l, s, e).filter(e).collect()?` |
+| Filtered window | `lens.range(s, e, where=...)` | `handle.range(s, e).filter(e).collect()?` |
 | Window aggregate | `lens.reduce(s, e, "avg")` | `handle.reduce(s, e, AggFunc::Avg)?` |
 | Lazy transform | `engine.derive(n, expr)` | `engine.derive(n, expr, None)?` |
 | Materialised transform | `engine.xderive(n, expr)` | `engine.xderive(n, expr, None)?` |
-| Rolling window | `tau.avg(l, -300, 0)` | `libtau::avg(l, -300, 0)` |
+| Rolling window | `lens.avg_over(-300, 0)` | `handle.avg_over(-300, 0)` |
 | Audit provenance | `lens.history()` | `handle.history(None)?` |
-| Retention | `lens.set_ttl(secs)` | `engine.set_ttl(l, secs)?` |
+| Retention | `lens.set_ttl(secs)` | `handle.set_ttl(secs)?` |
 | Multi-dimensional lens | `create_lens_nd(...)` | `create_lens_nd(..., &axes)?` |
 | Transactions | `with engine.transaction():` | `engine.transaction(|e| ...)?` |

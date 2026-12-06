@@ -64,9 +64,10 @@ print(fahrenheit.at(1800))         # 65.3
 | `Tau.open_wal(path, compact_threshold=8)` | In memory plus one WAL file |
 | `Tau.open_disk(dir, compact_threshold=8, wal_fsync_each=True, wal_max_bytes=None)` | SSTable runs plus a per-database WAL |
 
-`with_wal(path)` and `with_disk_backend(dir)` are aliases of the last two.
-
 `Tau` is a context manager. `with tau.Tau() as engine:` flushes the WAL on exit.
+A `Lens` holds its own reference to the engine, so it stays valid after the
+Python `Tau` object is gone. There is no separate close call: dropping every
+`Tau` and `Lens` releases the engine.
 
 Properties: `active`, `databases`, `lenses`, `is_in_transaction`.
 
@@ -84,8 +85,11 @@ same = engine["temp"]                             # by name
 
 Lens methods: `name`, `expr`, `append`, `append_batch`, `append_nd`,
 `copy_csv`, `at`, `at_nd`, `range`, `range_nd`, `reduce`, `min`, `max`, `avg`,
-`sum`, `count`, `history`, `set_ttl`, `unset_ttl`, `set_compact`,
-`unset_compact`, `drop`.
+`sum`, `count`, `min_over`, `max_over`, `avg_over`, `sum_over`, `count_over`,
+`history`, `set_ttl`, `unset_ttl`, `set_compact`, `unset_compact`, `drop`.
+
+Only a base lens accepts a write. A write through a derived lens raises
+`tau.TauError`.
 
 - `lens[t]` is `lens.at(t)`.
 - `lens[a:b]` is `lens.range(a, b)`.
@@ -95,7 +99,9 @@ Lens methods: `name`, `expr`, `append`, `append_batch`, `append_nd`,
 A value is `int`, `float`, `str`, `bool` or `None`. A base lens declares one
 type: `"int"`, `"float"`, `"str"` or `"bool"`. `None` is accepted by every
 type. `bool` is checked before `int`, because Python `bool` is a subclass of
-`int`.
+`int`. Numpy scalars (`numpy.int64`, `numpy.float64`, `numpy.bool_`,
+`numpy.str_`) are accepted anywhere a value is accepted, and results come back
+as ordinary Python scalars.
 
 ## Reads
 
@@ -133,13 +139,13 @@ A number or string on either side becomes a literal.
 ```python
 fahrenheit = temp * 1.8 + 32.0
 hot = temp > 25.0
-window = tau.avg("temp", -600, 0)
+window = temp.avg_over(-600, 0)
 both = (temp > 20.0) & (temp < 30.0)
 ```
 
-Module functions: `tau.lens(name)`, `tau.lit(value)`, `tau.min`, `tau.max`,
-`tau.avg`, `tau.sum`, `tau.count`. Each aggregate takes
-`(lens, rel_start, rel_end)` and covers `[t + rel_start, t + rel_end)`.
+A lens builds a rolling window with `min_over`, `max_over`, `avg_over`,
+`sum_over` or `count_over`. Each takes `(rel_start, rel_end)` and covers
+`[t + rel_start, t + rel_end)`.
 
 ## Transactions
 
