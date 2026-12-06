@@ -1,6 +1,6 @@
 base_url = "https://tau.bxrne.com"
 title = "tau"
-description = "A time-series database built on immutable, layered temporal intervals."
+description = "An embeddable bitemporal time-series engine for Rust and Python."
 default_language = "en"
 theme = "zerm"
 compile_sass = true
@@ -16,7 +16,7 @@ show_author = false
 show_categories = true
 show_tags = true
 theme_color = "orange"
-show_menu_items = 4
+show_menu_items = 6
 custom_css = true
 
 full_width = false
@@ -32,13 +32,10 @@ logo_home_link = ""
 main_menu = [
           {url="/docs/overview/", name="Overview"},
           {url="/docs/how-it-works/", name="How it works"},
-          {url="/docs/tauql/", name="TauQL"},
-          {url="/docs/scripting/", name="Scripting"},
+          {url="/docs/pytau/", name="Python"},
+          {url="/docs/tutorial/", name="Tutorial"},
           {url="/docs/examples/", name="Examples"},
-          {url="/docs/dst/", name="DST"},
-          {url="/docs/testing/", name="Testing"},
-          {url="/docs/configuration/", name="Configuration"},
-          {url="/docs/containers/", name="Containers"},
+          {url="/docs/testing/", name="Verification"},
 ]
 
 menu_more = "show more"

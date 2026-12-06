@@ -16,7 +16,7 @@ pub struct InMemory<V> {
     compact_threshold: usize,
     /// Per-lens compaction threshold overrides.  `Some(n)` means this lens
     /// compacts when it exceeds `n` layers (0 = never); absent means use the
-    /// server-wide `compact_threshold`.
+    /// engine-wide `compact_threshold`.
     lens_compact: HashMap<String, usize>,
 }
 

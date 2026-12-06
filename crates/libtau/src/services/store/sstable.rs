@@ -1,13 +1,13 @@
-//! SSTable-based on-disk backend: immutable, block-skippable **runs** plus a
+//! `SSTable`-based on-disk backend: immutable, block-skippable **runs** plus a
 //! small durable **manifest**, with newest-wins resolved at **read time**
 //! (MVCC) instead of write time.
 //!
 //! # Why this exists
 //!
-//! [`Disk`](crate::services::store::Disk) rewrites the *entire* accumulated state into
-//! one file on every checkpoint. That is fine at small scale but does not
-//! survive billions of points. Tau's append/compact/newest-wins model is
-//! already a naive LSM tree — this backend makes that explicit and on-disk:
+//! Rewriting the entire accumulated state into one file on every checkpoint is
+//! fine at small scale, but it does not survive billions of points. Tau's
+//! append, compact and newest-wins model is already a naive LSM tree. This
+//! backend makes that explicit and puts it on disk:
 //!
 //! - a **memtable** (the same `Arc<[Layer]>` RCU stack `InMemory` uses) absorbs
 //!   appends;
@@ -15,7 +15,7 @@
 //!   instead of rewriting anything that already exists on disk;
 //! - a **manifest** (small, atomically rewritten) lists the live run ids;
 //! - reads merge the memtable with the runs, resolving newest-wins and
-//!   `AS OF` **at read time**: stab the covering versions, take
+//!   `AS OF` **at read time**: find the covering versions, then take
 //!   `argmax written_at` (optionally `<= as_of`).
 //!
 //! # Compaction trigger
@@ -23,55 +23,47 @@
 //! A lens's data can be split across the memtable and any number of runs, but
 //! there is exactly **one** place that decides when to compact it:
 //! [`Sstable::consolidate_lens`], fired from [`Store::append`] whenever
-//! `layer_count[lens]` (a running total spanning memtable *and* every run,
-//! persisted in the manifest) exceeds `compact_threshold` — the identical
-//! condition and identical scope `InMemory::append` uses on its single
-//! unified `Vec<Layer>`. This one-trigger design replaces an earlier version
-//! with three overlapping, partial triggers (memtable-local count, an
-//! unconditional per-checkpoint absorb loop, and a run-count threshold reusing
-//! the same field for a different unit) whose gaps let a lens's data go
-//! un-consolidated in specific interleavings — invisible to `AT`/`RANGE`/
-//! `AS OF` (newest-wins doesn't care how many redundant older entries exist)
-//! but not to `REDUCE … USING sum`/`avg`, which deliberately counts raw,
-//! unmerged segments and so is directly sensitive to how many physical layers
-//! survive. `gc_runs` (merging run *files*, not lens data) is a separate,
-//! purely space-driven optimisation gated by its own `run_gc_threshold` — it
-//! never needs to run for `consolidate_lens`'s guarantee to hold.
+//! `layer_count[lens]` (a running total spanning the memtable *and* every run,
+//! persisted in the manifest) exceeds `compact_threshold`. `InMemory::append`
+//! uses the same condition and the same scope on its single unified
+//! `Vec<Layer>`. One trigger avoids gaps between partial triggers, which could
+//! leave a lens un-consolidated. Those gaps are invisible to `at`, `range` and
+//! `AS OF` (newest-wins does not care about redundant older entries), but not
+//! to `reduce` with `sum` or `avg`, which counts raw, unmerged segments.
+//! `gc_runs` (merging run *files*, not lens data) is a separate, space-driven
+//! pass gated by `run_gc_threshold`. Correctness never depends on it.
 //!
 //! # Run file format
 //!
 //! ```text
-//! header: MAGIC "TAUR" (4) + VERSION (1) + FLAGS (1, bit0=encrypted) + CRC32 (4, over magic+version+flags)
-//! body:   zstd-compressed, optionally AES-256-GCM-encrypted:
-//!           entry_count u32 LE
-//!           entries, sorted by (lens, coords[0].lo, coords[1..], written_at desc):
-//!             lens (len u32 LE + utf8), layer_id u64 LE, written_at i64 LE, epoch u64 LE,
-//!             arity u8, arity * (lo i64 LE, hi i64 LE), value (Codec-encoded)
-//! footer: uncompressed (so skip-checks never decompress the body), optionally encrypted:
-//!           lens_count u32 LE, then per lens: name, min_start i64 LE, max_end i64 LE,
-//!           count u32 LE, bloom_n_bits u32 LE, bloom_byte_len u32 LE, bloom bytes
-//! trailer: footer_len u32 LE (last 4 bytes of the file — lets a reader seek from EOF)
+//! header:  MAGIC "TAUR" (4) + VERSION (1) + FLAGS (1) + CRC32 (4, over magic+version+flags)
+//! body:    entry_count u32 LE
+//!          entries, sorted by (lens, coords[0].lo, coords[1..], written_at desc):
+//!            lens (len u32 LE + utf8), layer_id u64 LE, written_at i64 LE, epoch u64 LE,
+//!            arity u8, arity * (lo i64 LE, hi i64 LE), value (Codec-encoded)
+//! footer:  lens_count u32 LE, then per lens: name, min_start i64 LE, max_end i64 LE,
+//!          count u32 LE, bloom_n_bits u32 LE, bloom_byte_len u32 LE, bloom bytes
+//! trailer: footer_len u32 LE (the last 4 bytes, so a reader seeks from EOF)
 //! ```
 //!
-//! A run is skipped **without decoding its body** when the footer proves the
+//! A run is skipped **without reading its body** when the footer proves the
 //! queried lens is absent, its `[min_start, max_end)` cannot cover the query,
 //! or (for a point query) its bloom filter rules the point out.
 //!
 //! `epoch` lets `DROP LENS` followed by `CREATE LENS` of the same name shadow
-//! all pre-drop entries without physically touching old run files: `drop_lens`
-//! bumps the lens's epoch (persisted in the manifest); reads only consider
-//! entries at the *current* epoch. This is the same idea as `written_at`
-//! MVCC, one level coarser.
+//! all pre-drop entries without touching old run files. `drop_lens` bumps the
+//! lens's epoch (persisted in the manifest), and reads only consider entries at
+//! the *current* epoch. This is the same idea as `written_at` MVCC, one level
+//! coarser.
 //!
 //! # Scoping note
 //!
-//! A relevant run's body is decoded in full (all lenses it contains), not just
-//! the queried lens — there is no intra-run block index yet, only run-level
-//! skipping via the footer. That is the natural next optimisation; it was left
-//! out here to keep this landing reviewable. A prior evaluation of intra-layer
-//! indexing (interval tree vs. linear fast-skip) reached the same conclusion
-//! for this backend's runs as it did for in-memory layers — see
-//! `storage/README.md`.
+//! A relevant run's body is read in full (all lenses it contains), not just
+//! the queried lens. There is no intra-run block index yet, only run-level
+//! skipping through the footer. That is the natural next optimisation. An
+//! interval tree pays off only past about 1000 disjoint fragments per layer,
+//! and it loses on heavily overlapping cases, so linear fast-skip is the right
+//! default for now.
 
 use crate::crc32;
 use crate::model::{Layer, LayerId, Tau, Timestamp};
@@ -94,8 +86,7 @@ const MAX_AXES: usize = 64;
 /// corrupted length prefix triggering an oversized allocation.
 const MAX_PREALLOC: usize = 1 << 24;
 
-// primitive byte IO — deliberately duplicated from `disk.rs` rather than
-// shared, so this module cannot destabilise the already-hardened Disk format.
+// Primitive byte I/O, kept local to this module.
 
 fn checksum(data: &[u8]) -> u32 {
     crc32::crc32(data)
@@ -1315,7 +1306,7 @@ mod tests {
     /// (unlike `AT`/`RANGE`/`AS OF`, which only care about the newest-wins
     /// *result*). Used below to compare `Sstable` against `InMemory` — the
     /// single-unified-stack reference — without needing the full executor/
-    /// TauQL/wall-clock stack.
+    /// execution and wall-clock stack.
     fn raw_reduce_sum(layers: &[Layer<i32>], start: i64, end: i64) -> i64 {
         if start >= end {
             return 0;
