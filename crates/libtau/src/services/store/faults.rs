@@ -47,12 +47,6 @@ impl FaultInjector {
         self.wal_writes_until_failure.store(-1, Ordering::SeqCst);
     }
 
-    /// Whether a WAL-write fault is currently armed.
-    #[must_use]
-    pub fn is_armed(&self) -> bool {
-        self.wal_writes_until_failure.load(Ordering::SeqCst) > 0
-    }
-
     /// Called by the WAL before each write. Counts down and, when the armed
     /// write is reached, disarms and returns the injected error.
     pub(crate) fn check_wal_write(&self) -> io::Result<()> {
@@ -70,18 +64,4 @@ impl FaultInjector {
             Ok(())
         }
     }
-}
-
-#[cfg(test)]
-mod tests {
-    #![allow(
-        clippy::arithmetic_side_effects,
-        clippy::as_conversions,
-        clippy::cast_lossless,
-        clippy::cast_possible_truncation,
-        clippy::cast_possible_wrap,
-        clippy::cast_precision_loss,
-        clippy::cast_sign_loss,
-        clippy::float_cmp
-    )]
 }

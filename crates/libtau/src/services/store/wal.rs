@@ -292,12 +292,6 @@ impl Wal {
         self.max_bytes = Some(bytes);
     }
 
-    /// Return the current on-disk size of the WAL file in bytes, or `0`.
-    #[must_use]
-    pub fn size_bytes(&self) -> u64 {
-        fs::metadata(&self.path).map_or(0, |m| m.len())
-    }
-
     /// Returns `true` when a max-bytes limit is configured and reached.
     #[must_use]
     pub fn needs_rotation(&self) -> bool {

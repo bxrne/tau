@@ -122,16 +122,6 @@ where
         }
     }
 
-    /// Return the on-disk size of the WAL file in bytes, or `0` when no WAL is
-    /// configured or the file cannot be stat-ed.
-    pub fn wal_size_bytes(&self) -> u64 {
-        self.wal.as_ref().map_or(0, |wal| {
-            wal.lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .size_bytes()
-        })
-    }
-
     /// Flush and fsync the WAL explicitly.  Used for group-commit: after
     /// `set_wal_fsync_each(false)`, call this periodically to enforce a
     /// durability boundary without syncing on every record.
