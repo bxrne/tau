@@ -91,15 +91,16 @@ several layers cover the same point, the **newest** one wins. This rule has no
 configuration. A correction is just a newer layer.
 
 Because each layer carries `written_at`, you can wind the transaction clock
-back. `at_as_of(lens, t, as_of)` resolves newest-wins over the layers written at
-or before `as_of`. `history(lens)` lists the layers that survive.
+back. `lens.at_as_of(t, as_of)` resolves newest-wins over the layers written at
+or before `as_of`. `lens.history()` lists the layers that survive.
 
 ## Expressions and aggregates
 
 An `Expr` is a tree. It holds literals, lens references, unary operators
 (`-`, `!`), binary operators (`+ - * / % == != < <= > >= && ||`) and aggregates.
-An aggregate `avg(cpu, -600, 0)` covers `[t - 600, t)` at evaluation time `t`.
-`avg` is weighted by duration, `sum` adds values, and `count` counts segments.
+A rolling aggregate `cpu.avg_over(-600, 0)` covers `[t - 600, t)` at evaluation
+time `t`. `avg_over` is weighted by duration, `sum_over` adds values, and
+`count_over` counts segments.
 
 In Python, operators build expressions directly:
 

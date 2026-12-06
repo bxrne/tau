@@ -92,10 +92,10 @@ cd crates/pytau
 uv run --no-sync pytest
 ```
 
-They cover scalar round trips (including the `bool` versus `int` distinction),
-corrections and `as_of`, range versus point lookups, lens indexing, derived
-versus materialised lenses, transactions, WAL reopen, backup and restore,
-fault injection and multi-dimensional lenses.
+They cover scalar round trips (including the `bool` versus `int` distinction
+and numpy scalars), corrections and `as_of`, range versus point lookups, lens
+indexing, derived versus materialised lenses, transactions, WAL reopen, backup
+and restore, fault injection and multi-dimensional lenses.
 
 ## What each layer catches
 

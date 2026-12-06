@@ -109,6 +109,4 @@ let value = temp.at(1800)?;
 - [Examples](/docs/examples/): copy-pasteable snippets.
 - [Verification](/docs/testing/): Verus proofs and Hegel property tests.
 
----
-
 <em class="colophon">Open source under the <a href="https://github.com/bxrne/tau/blob/master/LICENSE">Apache 2.0 license</a>. Correctness is enforced by Verus proofs and Hegel property tests. See <a href="/docs/testing/">Verification</a>.</em>
