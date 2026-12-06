@@ -29,23 +29,10 @@ impl Clock {
         }
     }
 
-    /// A clock pinned at `ms` from birth.
-    #[must_use]
-    pub const fn fixed(ms: Timestamp) -> Self {
-        Self {
-            fixed_ms: AtomicI64::new(ms),
-        }
-    }
-
     /// Pin "now" (millisecond resolution) for deterministic simulation.
     /// Pass `0` to [`Clock::clear_fixed`] to restore the system clock.
     pub fn set_fixed_now_ms(&self, ms: Timestamp) {
         self.fixed_ms.store(ms, Ordering::Relaxed);
-    }
-
-    /// Pin "now" from a seconds value (convenience over [`Clock::set_fixed_now_ms`]).
-    pub fn set_fixed_now_secs(&self, secs: Timestamp) {
-        self.set_fixed_now_ms(secs.saturating_mul(1000));
     }
 
     /// Restore the system wall clock.
@@ -79,18 +66,4 @@ pub(crate) fn system_now_ms() -> Timestamp {
         .map_or(0, |d| {
             i64::try_from(d.as_millis()).unwrap_or(Timestamp::MAX)
         })
-}
-
-#[cfg(test)]
-mod tests {
-    #![allow(
-        clippy::arithmetic_side_effects,
-        clippy::as_conversions,
-        clippy::cast_lossless,
-        clippy::cast_possible_truncation,
-        clippy::cast_possible_wrap,
-        clippy::cast_precision_loss,
-        clippy::cast_sign_loss,
-        clippy::float_cmp
-    )]
 }
