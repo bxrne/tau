@@ -6,14 +6,9 @@
       "package-name": "libtau",
       "changelog-path": "CHANGELOG.md"
     },
-    "crates/tau": {
+    "crates/pytau": {
       "release-type": "rust",
-      "package-name": "tau",
-      "changelog-path": "CHANGELOG.md"
-    },
-    "crates/tauctl": {
-      "release-type": "rust",
-      "package-name": "tauctl",
+      "package-name": "pytau",
       "changelog-path": "CHANGELOG.md"
     }
   }

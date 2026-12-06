@@ -111,7 +111,7 @@ where
         }
     }
 
-    /// Attach a kernel-owned fault injector to this database's WAL (no-op
+    /// Attach an engine-owned fault injector to this database's WAL (no-op
     /// without a WAL).  Injected write failures then surface as clean
     /// `io::Error`s from `append`/`append_schema`.
     pub fn set_wal_fault_injector(&self, injector: Arc<crate::services::store::FaultInjector>) {
