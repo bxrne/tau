@@ -5,12 +5,14 @@ on:
     paths:
       - "crates/pytau/**"
       - "crates/libtau/**"
+      - "examples/**"
       - ".github/workflows/pytau.yml"
   push:
     branches: [master]
     paths:
       - "crates/pytau/**"
       - "crates/libtau/**"
+      - "examples/**"
       - ".github/workflows/pytau.yml"
 
 jobs:
@@ -24,6 +26,7 @@ jobs:
       - uses: astral-sh/setup-uv@v6
       - run: uv sync
       - run: uv run ruff check .
+      - run: uv run ruff check ../../examples
       - run: uv run ty check
 
   test:
@@ -42,5 +45,8 @@ jobs:
       - run: uv run maturin develop
       # --no-sync keeps the extension that maturin just built.
       - run: uv run --no-sync pytest
-      - run: uv run --no-sync python examples/memory.py
-      - run: uv run --no-sync python examples/durable.py
+      # The examples live in the repository root; run them all.
+      - run: uv run --no-sync python ../../examples/memory.py
+      - run: uv run --no-sync python ../../examples/durable.py
+      - run: uv run --no-sync python ../../examples/weather.py
+      - run: uv run --no-sync python ../../examples/finance.py
