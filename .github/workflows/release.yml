@@ -89,9 +89,12 @@ jobs:
           pattern: wheels-*
           path: dist
           merge-multiple: true
+      # The token is the PYPI_API_TOKEN secret. Set it with
+      # `gh secret set PYPI_API_TOKEN`.
       - uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: dist/
+          password: ${{ secrets.PYPI_API_TOKEN }}
 
   attach-wheels:
     needs: [build-wheels, build-sdist]
