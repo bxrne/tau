@@ -128,5 +128,7 @@ jobs:
           merge-multiple: true
       - uses: softprops/action-gh-release@v2
         with:
+          # The default token cannot update a release created by release-please.
+          token: ${{ secrets.RELEASE_TOKEN }}
           tag_name: ${{ github.event.inputs.tag || github.ref_name }}
           files: dist/*
