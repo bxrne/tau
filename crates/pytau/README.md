@@ -24,6 +24,9 @@ Operations are direct API calls, not SQL strings. Statement errors raise
 `tau.TauError`. Storage errors raise `OSError`. The full surface is in
 `tau.pyi`.
 
+Runnable feature tours live in `examples/` at the repository root:
+`memory.py`, `durable.py`, `weather.py` and `finance.py`.
+
 ## Install
 
 ```sh

@@ -1,11 +1,11 @@
 *.wal
 **/.hegel
 /docs/public/
+examples/durable-data
 /lcov.info
 /coverage.xml
 .env
 **/.env
-crates/pytau/examples/durable-data
 
 /target
 /demo

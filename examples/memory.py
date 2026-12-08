@@ -2,9 +2,9 @@
 
 The kernel lives in this process only. No files are written.
 
-Run from crates/pytau after `uv sync`:
+Run from the repository root after `uv sync` in crates/pytau:
 
-    uv run python examples/memory.py
+    uv run --project crates/pytau python examples/memory.py
 """
 
 import csv

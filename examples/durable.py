@@ -6,9 +6,9 @@ Two durability modes:
 - `open_disk`: a directory of per-database manifests, run files, and
   write-ahead logs.
 
-Run from crates/pytau after `uv sync`:
+Run from the repository root after `uv sync` in crates/pytau:
 
-    uv run python examples/durable.py
+    uv run --project crates/pytau python examples/durable.py
 """
 
 import csv
