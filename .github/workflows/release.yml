@@ -41,9 +41,22 @@ jobs:
         with:
           ref: ${{ github.event.inputs.tag || github.ref }}
       - uses: dtolnay/rust-toolchain@1.94.1
-      - run: cargo publish -p libtau --token "$CARGO_REGISTRY_TOKEN"
+      # A re-run must not fail on a version that is already on crates.io.
+      - name: Publish libtau
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          set -euo pipefail
+          version=$(cargo metadata --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(.name == "libtau") | .version')
+          url="https://crates.io/api/v1/crates/libtau/${version}"
+          status=$(curl -sS -o /dev/null -w '%{http_code}' \
+            -H 'User-Agent: tau-release' "$url")
+          if [ "$status" = "200" ]; then
+            echo "libtau ${version} is already on crates.io; skipping publish"
+          else
+            cargo publish -p libtau --token "$CARGO_REGISTRY_TOKEN"
+          fi
 
   # One wheel per OS and architecture. The pyo3 abi3-py39 feature makes
   # every wheel a stable-ABI cp39 wheel that installs on all CPython >= 3.9.
@@ -113,6 +126,8 @@ jobs:
         with:
           packages-dir: dist/
           password: ${{ secrets.PYPI_API_TOKEN }}
+          # A re-run must not fail on files that are already on PyPI.
+          skip-existing: true
 
   attach-wheels:
     needs: [build-wheels, build-sdist]
@@ -132,3 +147,4 @@ jobs:
           token: ${{ secrets.RELEASE_TOKEN }}
           tag_name: ${{ github.event.inputs.tag || github.ref_name }}
           files: dist/*
+          overwrite_files: true
