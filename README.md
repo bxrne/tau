@@ -1,5 +1,9 @@
 # Tau
 
+[![CI](https://github.com/bxrne/tau/actions/workflows/ci.yml/badge.svg)](https://github.com/bxrne/tau/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/taudb)](https://pypi.org/project/taudb/)
+[![crates.io](https://img.shields.io/crates/v/libtau)](https://crates.io/crates/libtau)
+
 Tau is an embeddable bitemporal time-series engine for Rust and Python. Every
 fact keeps two times: the valid time when it was true, and the transaction time
 when Tau learned it. A correction is a new append. Tau never overwrites data.
