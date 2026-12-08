@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.10.0](https://github.com/bxrne/tau/compare/libtau-v0.9.0...libtau-v0.10.0) (2026-12-08)
+
+
+### Features
+
+* add Verus verification module for core temporal invariants ([58386d1](https://github.com/bxrne/tau/commit/58386d14a64ec2bf49b667bc86cf311c26dc8f53))
+
+
+### Bug Fixes
+
+* durability, wire-format, atomicity, verification and release defects ([ce69dd9](https://github.com/bxrne/tau/commit/ce69dd999c141c81eaa7c85abd50a733de05b084))
+* **verus:** annotate the coverage quantifiers with triggers ([d8fe370](https://github.com/bxrne/tau/commit/d8fe3700e73e0684e93172888a8d713e7dae1f96))
+* **verus:** instantiate arity bounds and use implies in the box and max-hi proofs ([bec16ba](https://github.com/bxrne/tau/commit/bec16ba6b495e3186205e4b1e7f768c3253015b6))
+* **verus:** make spec_max_hi_from total and use implies in the replay proof ([0af7f78](https://github.com/bxrne/tau/commit/0af7f78fc1a19f8daa96c6d18420e2a9edcae546))
+
 ## [0.9.0](https://github.com/bxrne/tau/compare/libtau-v0.8.0...libtau-v0.9.0) (2026-07-27)
 
 
