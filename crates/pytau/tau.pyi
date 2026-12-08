@@ -1,8 +1,8 @@
 import types
 from collections.abc import Sequence
-from typing import Any, Literal, Protocol, overload
+from typing import Any, Literal, Protocol, TypeAlias, overload
 
-from typing_extensions import Self, TypeAlias
+from typing_extensions import Self
 
 class _Numeric(Protocol):
     """Matches numeric numpy scalars without importing numpy."""

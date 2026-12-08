@@ -15,8 +15,8 @@ test = false
 [features]
 default = []
 extension-module = ["pyo3/extension-module"]
-# Stable ABI wheels: one wheel per OS covers every CPython >= 3.9.
-abi3 = ["pyo3/abi3-py39"]
+# Stable ABI wheels: one wheel per OS covers every CPython >= 3.10.
+abi3 = ["pyo3/abi3-py310"]
 
 [dependencies]
 libtau = { workspace = true }

@@ -33,7 +33,7 @@ Runnable feature tours live in `examples/` at the repository root:
 uv pip install taudb
 ```
 
-Wheels are stable-ABI (`abi3`, CPython 3.9 and newer): one wheel per operating
+Wheels are stable-ABI (`abi3`, CPython 3.10 and newer): one wheel per operating
 system and architecture. An sdist is published for other platforms.
 
 ## Lens semantics
@@ -68,7 +68,7 @@ uvx maturin build --release --out dist   # build an abi3 wheel
 
 ## Cargo features
 
-- `abi3` (on for wheels): builds against the CPython 3.9 stable ABI, so one
-  wheel covers every CPython 3.9 or newer.
+- `abi3` (on for wheels): builds against the CPython 3.10 stable ABI, so one
+  wheel covers every CPython 3.10 or newer.
 - `extension-module`: links for a Python extension instead of a libpython
   host. Maturin enables it automatically.

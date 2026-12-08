@@ -6,12 +6,12 @@ build-backend = "maturin"
 name = "taudb"
 description = "Python bindings to embed the Tau bitemporal time-series engine."
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 license = "Apache-2.0"
 dynamic = ["version"]
 
 [dependency-groups]
-dev = ["maturin>=1.0,<2.0", "ruff", "ty", "pytest", "hypothesis", "numpy"]
+dev = ["maturin>=1.0,<2.0", "ruff", "ty", "pytest>=9.0.3", "hypothesis", "numpy"]
 
 [tool.maturin]
 module-name = "tau"
@@ -19,10 +19,10 @@ features = ["extension-module", "abi3"]
 include = ["tau.pyi"]
 
 [tool.ruff]
-target-version = "py39"
+target-version = "py310"
 
 [tool.ty.environment]
-python-version = "3.9"
+python-version = "3.10"
 
 [tool.ty.rules]
 # Expr and Lens overload the comparison operators to build expressions, not

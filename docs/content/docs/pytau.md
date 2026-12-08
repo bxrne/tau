@@ -24,7 +24,7 @@ To install from a built wheel:
 uv pip install dist/taudb-*.whl
 ```
 
-Wheels are stable-ABI (`abi3`, CPython 3.9 and newer): one wheel per OS and
+Wheels are stable-ABI (`abi3`, CPython 3.10 and newer): one wheel per OS and
 architecture. An sdist is published for other platforms.
 
 ## Build from source
