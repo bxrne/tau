@@ -6,8 +6,8 @@ when Tau learned it. A correction is a new append. Tau never overwrites data.
 A query can replay exactly what the engine believed at any past moment.
 
 The engine is one crate, `libtau`. The Python module `tau` (distributed as
-`tau-engine`, in `crates/pytau`) wraps it. There is no server and no query
-language. You call typed functions.
+`taudb`, in `crates/pytau`) wraps it. There is no server and no query language.
+You call typed functions.
 
 ## Key features
 
@@ -21,7 +21,7 @@ language. You call typed functions.
 ## Python quick start
 
 ```sh
-uv pip install tau-engine
+uv pip install taudb
 ```
 
 ```python
@@ -62,7 +62,7 @@ cd crates/pytau
 uv sync && uv run maturin develop
 uv run --no-sync pytest
 uv run ruff check . && uv run ty check
-uvx maturin build --release --out dist   # abi3 wheel, distribution tau-engine
+uvx maturin build --release --out dist   # abi3 wheel, distribution taudb
 ```
 
 ## Cargo features

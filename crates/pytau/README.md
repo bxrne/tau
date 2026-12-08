@@ -1,7 +1,7 @@
 # tau (Python bindings)
 
 Python bindings to embed the Tau bitemporal time-series engine in a Python
-process. The distribution is `tau-engine` and the import name is `tau`. It is
+process. The distribution is `taudb` and the import name is `tau`. It is
 a typed wrapper over `libtau`.
 
 ```python
@@ -30,7 +30,7 @@ Runnable feature tours live in `examples/` at the repository root:
 ## Install
 
 ```sh
-uv pip install tau-engine
+uv pip install taudb
 ```
 
 Wheels are stable-ABI (`abi3`, CPython 3.9 and newer): one wheel per operating
@@ -55,7 +55,7 @@ window can still interleave. Engines with a single database are race-free.
 
 ## Build with uv
 
-`tau-engine` uses the `maturin` backend.
+`taudb` uses the `maturin` backend.
 
 ```sh
 uv sync

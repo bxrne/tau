@@ -10,18 +10,18 @@ PyO3 and built with maturin.
 
 ## Install
 
-The distribution is `tau-engine`. The import name is `tau`. Use
+The distribution is `taudb`. The import name is `tau`. Use
 [`uv`](https://docs.astral.sh/uv/).
 
 ```sh
 uv venv
-uv pip install tau-engine
+uv pip install taudb
 ```
 
 To install from a built wheel:
 
 ```sh
-uv pip install dist/tau_engine-*.whl
+uv pip install dist/taudb-*.whl
 ```
 
 Wheels are stable-ABI (`abi3`, CPython 3.9 and newer): one wheel per OS and
@@ -38,7 +38,7 @@ uv run maturin develop
 ```
 
 `pyproject.toml` sets `module-name = "tau"`, so the wheel installs the
-`tau` module while the distribution stays `tau-engine`. The
+`tau` module while the distribution stays `taudb`. The
 `extension-module` and `abi3` features are on for wheels and off for `cargo`
 checks. After `maturin develop`, add `--no-sync` to `uv run` so that uv does
 not replace the built extension.

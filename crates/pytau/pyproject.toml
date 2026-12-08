@@ -3,7 +3,7 @@ requires = ["maturin>=1.0,<2.0"]
 build-backend = "maturin"
 
 [project]
-name = "tau-engine"
+name = "taudb"
 description = "Python bindings to embed the Tau bitemporal time-series engine."
 readme = "README.md"
 requires-python = ">=3.9"

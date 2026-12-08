@@ -719,7 +719,7 @@ wheels = [
 ]
 
 [[package]]
-name = "tau-engine"
+name = "taudb"
 source = { editable = "." }
 
 [package.dev-dependencies]
