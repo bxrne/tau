@@ -158,11 +158,12 @@ pub open spec fn spec_sorted_by_lo(taus: Seq<Tau>) -> bool {
 // The maximum axis-0 hi of a tau sequence, scanned from index `from`.
 // Empty (or exhausted) sequences yield i64::MIN, matching the runtime
 // `taus.iter().map(Tau::end).max().unwrap_or(Timestamp::MIN)`.
+// Total on all inputs: a negative `from` clamps to the empty case. Callers
+// only pass `from >= 0`.
 pub open spec fn spec_max_hi_from(taus: Seq<Tau>, from: int) -> i64
-    requires 0 <= from
     decreases taus.len() - from,
 {
-    if from >= taus.len() {
+    if from < 0 || from >= taus.len() {
         i64::MIN
     } else if taus[from].coords[0].hi >= spec_max_hi_from(taus, from + 1) {
         taus[from].coords[0].hi
@@ -437,7 +438,7 @@ proof fn spec_wal_replay_canonical_proof(entries: Seq<WalEntry>)
         spec_entry_layer_canonical(&entries[n]);
         assert forall |k: int|
             0 <= k < spec_replay_stack(entries).len()
-            ==> spec_layer_canonical(&spec_replay_stack(entries)[k]) by {
+            implies spec_layer_canonical(&spec_replay_stack(entries)[k]) by {
             if k < spec_replay_stack(prefix).len() {
                 assert(spec_replay_stack(entries)[k] =~= spec_replay_stack(prefix)[k]);
             }
