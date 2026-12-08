@@ -26,7 +26,7 @@ center = true
 # og_preview_img = ""
 
 
-copyright = "Copyright Adam Byrne"
+copyright = 'Copyright Adam Byrne · <a href="https://www.apache.org/licenses/LICENSE-2.0">Apache-2.0</a>'
 logo_text = "tau"
 logo_home_link = ""
 main_menu = [
