@@ -13,6 +13,9 @@ on:
       - "crates/libtau/Cargo.toml"
       - ".github/workflows/verus.yml"
 
+permissions:
+  contents: read
+
 env:
   VERUS_VERSION: 0.2026.11.29.f823b28
   # The pinned Verus release requires this exact rustc toolchain.
