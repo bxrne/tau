@@ -1,0 +1,16 @@
+# Changelog
+
+## [0.2.0](https://github.com/bxrne/tau/compare/pytau-v0.1.0...pytau-v0.2.0) (2026-12-08)
+
+
+### Features
+
+* accept numpy scalars and release the gil on engine calls ([a8f9ea3](https://github.com/bxrne/tau/commit/a8f9ea309411e4f84c8b82c37fc5265d5f36f961))
+* add initial uv.lock file for pytau crate configuration ([36ac0b1](https://github.com/bxrne/tau/commit/36ac0b163030a7008b7ab530f7ad8e787bca7414))
+* add libtau dependency and enhance README with usage examples ([4762f8d](https://github.com/bxrne/tau/commit/4762f8d5d74e375936e5fe1091ea820eb03aea48))
+* **pytau:** typed Pythonic API with expressions, lens indexing and context managers ([82a04bc](https://github.com/bxrne/tau/commit/82a04bc9e495c3c567e16d02e4f6a2505ca30453))
+
+
+### Bug Fixes
+
+* durability, wire-format, atomicity, verification and release defects ([ce69dd9](https://github.com/bxrne/tau/commit/ce69dd999c141c81eaa7c85abd50a733de05b084))
