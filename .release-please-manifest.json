@@ -1,4 +1,3 @@
 {
-  "crates/libtau": "0.9.0",
-  "crates/pytau": "0.1.0"
+  "crates/libtau": "0.9.0"
 }
