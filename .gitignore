@@ -15,3 +15,7 @@ examples/durable-data
 docs/.wrangler/cache/pages.json
 docs/.wrangler/cache/wrangler-account.json
 **/.hypothesis
+**/.pytest_cache
+**/.ruff_cache
+# Verus writes long-type diagnostic dumps next to the proof run.
+verus.long-type-*.txt
