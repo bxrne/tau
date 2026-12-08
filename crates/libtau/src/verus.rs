@@ -276,7 +276,11 @@ proof fn spec_box_disjoint_implies_at_most_one_box(taus: Seq<Tau>, pt: Seq<i64>)
     assert forall |i: int, j: int|
         #![trigger taus[i], taus[j]]
         0 <= i < taus.len() && 0 <= j < taus.len() && i != j
-        ==> !(spec_box_contains(&taus[i], pt) && spec_box_contains(&taus[j], pt)) by {
+        implies !(spec_box_contains(&taus[i], pt) && spec_box_contains(&taus[j], pt)) by {
+        // Instantiate the arity forall so the lemma's precondition on
+        // equal coordinate counts is in scope.
+        assert(taus[i].coords.len() == pt.len());
+        assert(taus[j].coords.len() == pt.len());
         if i < j {
             spec_disjoint_boxes_cannot_share_point(&taus[i], &taus[j], pt);
         } else {
@@ -392,7 +396,7 @@ proof fn spec_entry_layer_canonical(e: &WalEntry)
         assert(e.taus[idx].coords[0].hi == spec_max_hi(e.taus));
         assert forall |j: int|
             #![trigger e.taus[j]]
-            0 <= j < e.taus.len() ==> e.taus[j].coords[0].hi <= spec_max_hi(e.taus) by {
+            0 <= j < e.taus.len() implies e.taus[j].coords[0].hi <= spec_max_hi(e.taus) by {
             spec_max_hi_upper_bound(e.taus, 0, j);
         };
     }
