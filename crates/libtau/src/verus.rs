@@ -193,7 +193,9 @@ pub open spec fn spec_layer_canonical(l: &Layer) -> bool {
         && (forall |j: int|
             #![trigger l.taus[j]]
             0 <= j < l.taus.len() ==> l.taus[j].coords[0].hi <= l.max_end)
-        && (exists |j: int| 0 <= j < l.taus.len() && l.taus[j].coords[0].hi == l.max_end)
+        && (exists |j: int|
+            #![trigger l.taus[j]]
+            0 <= j < l.taus.len() && l.taus[j].coords[0].hi == l.max_end)
     })
 }
 
@@ -485,6 +487,7 @@ proof fn spec_visible_monotone(l: &Layer, t1: i64, t2: i64)
 // gap case motivated this correction.
 pub open spec fn spec_covers(l: &Layer, t: i64) -> bool {
     exists |i: int|
+        #![trigger l.taus[i]]
         0 <= i < l.taus.len()
         && l.taus[i].coords[0].lo <= t < l.taus[i].coords[0].hi
 }
