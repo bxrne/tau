@@ -180,14 +180,6 @@ The engine does no network I/O. Each operation is CPU-bound or file-bound. Plain
 threads and locks are simpler to reason about than an async runtime, and they
 need no runtime dependency.
 
-### Optional jemalloc
-
-The `jemalloc` feature registers `tikv-jemallocator` as the global allocator.
-The engine allocates often: RCU stack copies, sweep-line vectors and run
-decoding. jemalloc handles that pattern well. It is a feature, not a
-dependency, because a library must not choose the allocator of its host. The
-Python extension enables it by default on Unix.
-
 ### Optional Verus module
 
 The `verus` feature compiles `src/verus.rs` with `vstd`. The module states the

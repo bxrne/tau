@@ -72,9 +72,3 @@ uvx maturin build --release --out dist   # build an abi3 wheel
   wheel covers every CPython 3.9 or newer.
 - `extension-module`: links for a Python extension instead of a libpython
   host. Maturin enables it automatically.
-- `jemalloc` (opt-in, off by default): registers `tikv-jemallocator` as the
-  global allocator. Do not enable it for the wheel. jemalloc uses
-  initial-exec TLS, which a `dlopen`ed extension cannot allocate on Linux;
-  `import tau` then fails with
-  `ImportError: cannot allocate memory in static TLS block`. Enable it only
-  when linking this crate as an rlib into a host binary.

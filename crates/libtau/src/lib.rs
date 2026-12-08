@@ -1,10 +1,6 @@
 //! libtau: an embeddable bitemporal time-series database with zero runtime
 //! dependencies.
 
-#[cfg(all(feature = "jemalloc", not(target_env = "msvc")))]
-#[global_allocator]
-static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
-
 pub mod clock;
 pub(crate) mod crc32;
 pub mod engine;

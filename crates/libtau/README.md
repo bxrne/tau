@@ -44,7 +44,6 @@ write returns an error at runtime (`MaterialisedLens` for a materialised lens,
 
 ## Cargo features
 
-- `jemalloc`: registers `tikv-jemallocator` as the global allocator (not on MSVC).
 - `verus`: compiles `src/verus.rs` with `vstd` for formal verification.
 
 ## Verification

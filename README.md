@@ -67,9 +67,8 @@ uvx maturin build --release --out dist   # abi3 wheel, distribution tau-engine
 
 ## Cargo features
 
-`libtau` has two optional features:
+`libtau` has one optional feature:
 
-- `jemalloc`: registers `tikv-jemallocator` as the global allocator. It is not available on MSVC targets.
 - `verus`: compiles the formal verification module `src/verus.rs` with its `vstd` dependency.
 
 ## Docs

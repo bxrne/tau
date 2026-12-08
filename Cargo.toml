@@ -17,7 +17,6 @@ hegeltest = "0.14.12"
 hegeltest-macros = "0.14.12"
 pretty_assertions = "1.4"
 tempfile = "3.27.0"
-tikv-jemallocator = "0.7"
 
 # Strict lints. They teach Rust and they stop panics at run time.
 # Test code may unwrap, expect, panic and index. See clippy.toml.
