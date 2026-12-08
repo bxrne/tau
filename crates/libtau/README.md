@@ -42,6 +42,23 @@ growth.
 write returns an error at runtime (`MaterialisedLens` for a materialised lens,
 `UnknownLens` for a lazy derived lens).
 
+## Migration from 0.9
+
+The server-side parts of the crate are removed, and the crate root no
+longer exports them:
+
+- the `kernel` and `crypto` modules
+- the query language: `parse`, `parse_literal`, `Stmt`,
+  `format_parse_error` and `needs_registry_lock`
+- the wire protocol: `Response` and `WireError`
+- `AuthService`, `Perm`, `User` and `UserStore`
+- `Metrics`, `MetricsService` and `Op`
+- `DbService`, `QueryService` and `Output`
+
+`Tau` is now the engine handle, for example `Tau::in_memory()`. In 0.9 the
+name `Tau` was the model value type. Use the engine API and `Expr`
+expressions in place of the query language.
+
 ## Cargo features
 
 - `verus`: compiles `src/verus.rs` with `vstd` for formal verification.
