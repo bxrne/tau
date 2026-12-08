@@ -15,12 +15,16 @@ on:
 
 env:
   VERUS_VERSION: 0.2026.11.29.f823b28
+  # The pinned Verus release requires this exact rustc toolchain.
+  VERUS_RUST_TOOLCHAIN: 1.100.0
 
 jobs:
   prove:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Install the Rust toolchain Verus requires
+        run: rustup toolchain install "$VERUS_RUST_TOOLCHAIN" --profile minimal
       - name: Install Verus
         run: |
           curl -sSfL -o verus.zip "https://github.com/verus-lang/verus/releases/download/release/${VERUS_VERSION}/verus-${VERUS_VERSION}-x86-linux.zip"
