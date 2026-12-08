@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.0.0](https://github.com/bxrne/tau/compare/pytau-v0.1.0...pytau-v1.0.0) (2026-12-08)
+
+
+### ⚠ BREAKING CHANGES
+
+* **pytau:** require python 3.10
+
+### Features
+
+* **pytau:** require python 3.10 ([6501504](https://github.com/bxrne/tau/commit/6501504b50263b5434d0191258c7eaf4414816b9))
+
 ## 0.1.0 (2026-12-08)
 
 
