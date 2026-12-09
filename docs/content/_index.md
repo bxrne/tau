@@ -54,6 +54,7 @@ Most time-series stores have one axis of time and mutate in place. A restated pr
 <li><b>Composable lenses.</b> <span><code>derive</code> for lazy re-evaluation against the latest corrections. <code>xderive</code> for materialised signals that refresh on write. Compose a spread, a rolling stat or a risk metric over the same base lens.</span></li>
 <li><b>Multi-dimensional lenses.</b> <span>Declare extra axes such as instrument or venue. A tau is then a box with one coordinate per axis, and you query one coordinate per axis or sweep time with the rest fixed.</span></li>
 <li><b>Embeddable.</b> <span>One library with zero runtime dependencies in the default Rust build. Use <code>libtau</code> from Rust or <code>tau</code> from Python. There is no server.</span></li>
+<li><b>Plays well with Python.</b> <span>Declare a lens with <code>float</code>, <code>tau.DType.FLOAT</code> or a numpy dtype. Bulk-load numpy arrays and pandas DataFrames, and export structured arrays, DataFrames or matplotlib step points. Numpy and pandas import lazily, so nothing extra is required.</span></li>
 <li><b>Proven correct.</b> <span>Compaction preserves every <code>at</code>, <code>range</code>, <code>reduce</code>, <code>as_of</code> and <code>history</code> result. Verus proofs and Hegel property tests enforce the core invariants on every build.</span></li>
 </ul>
 
@@ -68,14 +69,14 @@ Most time-series stores have one axis of time and mutate in place. A restated pr
 Python, with <code>uv</code>:
 
 ```bash
-uv pip install tau
+uv pip install taudb
 ```
 
 ```python
 import tau
 
 engine = tau.Tau()
-temp = engine.create_lens("temp", "float")
+temp = engine.create_lens("temp", float)   # or tau.DType.FLOAT, "float", numpy.float64
 temp.append(0, 3600, 18.5)
 
 print(temp[1800])                # 18.5

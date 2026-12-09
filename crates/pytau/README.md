@@ -24,26 +24,67 @@ Operations are direct API calls, not SQL strings. Statement errors raise
 `tau.TauError`. Storage errors raise `OSError`. The full surface is in
 `tau.pyi`.
 
-## Dtypes and array interoperability
+## Dtypes
 
-`create_lens(name, dtype)` requires a dtype and accepts `tau.DType.FLOAT`, the
-builtin `float`, the name `"float"`, or a numpy dtype such as `numpy.float64`.
-The same forms work for `int`, `str` and `bool`.
+`create_lens(name, dtype)` requires a dtype. Pick the form that reads best;
+they are equivalent:
 
-Numpy, pandas and matplotlib interoperate without becoming dependencies:
+```python
+import numpy
 
-- `lens.to_numpy()` returns a structured array with `start`, `end`, `value`.
-- `lens.to_frame()` returns a pandas DataFrame with the same columns.
-- `lens.to_step()` returns `(x, y)` for `ax.step(x, y, where="post")`.
-- `lens.append_array(start, end, values)` appends parallel arrays as one layer.
-- `lens.append_frame(frame)` appends a dataframe with `start`, `end`, `value`
-  columns as one layer.
+engine.create_lens("a", tau.DType.FLOAT)
+engine.create_lens("b", float)
+engine.create_lens("c", "float")
+engine.create_lens("d", numpy.float64)      # or numpy.dtype("float64")
+```
 
-Exports import numpy or pandas lazily on first call. Appends convert through
-`tolist()`, so they need no imports at all.
+The same forms work for `int`, `str` and `bool`, and for `create_lens_nd`.
+`tau.DType` exposes `INT`, `FLOAT`, `STR` and `BOOL`, each with a `name`
+property. Numpy is only imported when another form does not match.
+
+## NumPy, pandas and matplotlib
+
+The core module has no third-party imports. Exports import numpy or pandas
+lazily on first call, so install what you use:
+
+```sh
+uv pip install numpy pandas matplotlib
+```
+
+```python
+import numpy as np
+
+# Bulk writes. Arrays, Series, DataFrames and plain sequences all work,
+# because appends convert arguments through tolist().
+temp.append_array(
+    np.array([0, 3600]),
+    np.array([3600, 7200]),
+    np.array([18.5, 21.0]),
+)
+temp.append_frame(frame)                                # start, end, value
+temp.append_frame(frame, start="lo", end="hi", value="reading")
+
+# Exports. Bounds default to the full time axis.
+arr = temp.to_numpy()             # structured array: start, end, value
+arr = temp.to_numpy(0, 3600)      # bounded
+frame = temp.to_frame()           # DataFrame: start, end, value
+x, y = temp.to_step()             # step-plot points
+
+import matplotlib.pyplot as plt
+fig, ax = plt.subplots()
+ax.step(x, y, where="post")
+```
+
+In `to_numpy`, `start` and `end` are `<i8`. The `value` dtype is inferred from
+the non-null values (`<f8`, `<i8`, `?` or object); a `None` in a float column
+becomes NaN. In `to_step`, a gap between segments inserts one NaN so the line
+breaks. `examples/interop.py` runs the full round trip, including the plot.
+
+The full API reference lives at
+[tau.bxrne.com/docs/pytau](https://tau.bxrne.com/docs/pytau/).
 
 Runnable feature tours live in `examples/` at the repository root:
-`memory.py`, `durable.py`, `weather.py` and `finance.py`.
+`memory.py`, `durable.py`, `weather.py`, `finance.py` and `interop.py`.
 
 ## Install
 

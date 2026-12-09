@@ -5,8 +5,8 @@ template = "page.html"
 +++
 
 Short, copy-pasteable examples for common workloads. Each one is shown in
-Python and in Rust. Timestamps are opaque `i64` values. These examples use
-seconds.
+Python and in Rust, except the Python-only interoperability section at the
+end. Timestamps are opaque `i64` values. These examples use seconds.
 
 For the full API see the [Python reference](/docs/pytau/) and the
 [overview](/docs/overview/).
@@ -232,12 +232,97 @@ other.restore("copy", "backup.wal")?;
 other.use_database("copy")?;
 ```
 
+## NumPy, pandas and matplotlib
+
+Python only. The core module has no third-party imports; numpy and pandas
+import lazily on first use. Install what you need:
+
+```sh
+uv pip install numpy pandas matplotlib
+```
+
+A dtype is required at creation, and the forms are interchangeable:
+
+```python
+import numpy as np
+import pandas as pd
+import tau
+
+engine = tau.Tau()
+a = engine.create_lens("a", tau.DType.FLOAT)
+b = engine.create_lens("b", float)
+c = engine.create_lens("c", "float")
+d = engine.create_lens("d", np.float64)      # or np.dtype("float64")
+count = engine.create_lens("count", np.int64)
+```
+
+Bulk-load numpy arrays as one atomic layer, then correct from a DataFrame
+with custom column names:
+
+```python
+temp = engine.create_lens("temp", tau.DType.FLOAT)
+temp.append_array(
+    np.array([0, 3600, 7200]),
+    np.array([3600, 7200, 10800]),
+    np.array([18.5, 21.0, 19.25]),
+)
+
+corrections = pd.DataFrame({"lo": [3600], "hi": [7200], "reading": [21.5]})
+temp.append_frame(corrections, start="lo", end="hi", value="reading")
+print(temp.at(5400))          # 21.5
+```
+
+Export a structured array or a DataFrame. Bounds default to the full time
+axis:
+
+```python
+arr = temp.to_numpy()
+print(arr.dtype)              # [('start', '<i8'), ('end', '<i8'), ('value', '<f8')]
+print(arr["value"].tolist())  # [18.5, 21.5, 19.25]
+
+frame = temp.to_frame(0, 10800)
+#    start    end  value
+# 0      0   3600  18.50
+# 1   3600   7200  21.50
+# 2   7200  10800  19.25
+```
+
+`to_frame` and `append_frame` are inverses, so a frame rebuilds the same
+segments in another engine:
+
+```python
+replica = tau.Tau()
+copy = replica.create_lens("temp_copy", float)
+copy.append_frame(frame)
+assert copy[:] == temp[:]
+```
+
+For matplotlib, take step points and plot them. A gap between segments
+inserts one NaN, so the line breaks instead of interpolating:
+
+```python
+import matplotlib.pyplot as plt
+
+x, y = temp.to_step()
+fig, ax = plt.subplots()
+ax.step(x, y, where="post")
+```
+
+The whole round trip, including the plot, runs as `examples/interop.py` in
+the repository.
+
 ## Cheatsheet
 
 | Goal | Python | Rust |
 |------|--------|------|
+| Declare a lens | `engine.create_lens("x", float)` | `engine.create_lens("x", Type::Float)?` |
 | Record a fact over `[s, e)` | `lens.append(s, e, v)` | `handle.append(s, e, v)?` |
 | Atomic multi-fact batch | `lens.append_batch([(s, e, v)])` | `handle.append_batch(taus)?` |
+| Append arrays | `lens.append_array(starts, ends, values)` | `handle.append_batch(taus)?` |
+| Append a DataFrame | `lens.append_frame(df)` | n/a |
+| Export to numpy | `lens.to_numpy()` | n/a |
+| Export to pandas | `lens.to_frame()` | n/a |
+| Step-plot points | `lens.to_step()` | n/a |
 | Correct history | append again | append again |
 | Value now | `lens[t]` or `lens.at(t)` | `handle.at(t)?` |
 | Value as of a past write | `lens.at(t, as_of=ts)` | `handle.at_as_of(t, ts)?` |

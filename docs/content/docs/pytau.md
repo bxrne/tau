@@ -49,7 +49,7 @@ not replace the built extension.
 import tau
 
 engine = tau.Tau()                 # in-memory engine with a default database
-temp = engine.create_lens("temp", float)
+temp = engine.create_lens("temp", float)   # or tau.DType.FLOAT, "float", numpy.float64
 temp.append(0, 3600, 18.5)
 
 print(temp.at(1800))                # 18.5
@@ -194,6 +194,9 @@ the gap.
 `append_array` and `append_frame` need no imports: they convert arguments
 through `tolist()` when available, so numpy arrays, pandas Series, DataFrames
 and plain sequences all work.
+
+For a runnable version of every snippet here, including the plot, see
+`examples/interop.py` in the repository.
 
 ## Expressions
 

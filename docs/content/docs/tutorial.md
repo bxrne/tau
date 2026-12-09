@@ -34,7 +34,9 @@ let temp = engine.create_lens("temperature", Type::Float)?;
 ```
 
 `Tau()` creates an in-memory engine with a `default` database. The lens is a
-base handle: it accepts writes.
+base handle: it accepts writes. The second argument is the dtype, and the
+forms are interchangeable: `float`, `tau.DType.FLOAT`, `"float"` or
+`numpy.float64` declare the same lens.
 
 ## Step 2: record the original readings
 
@@ -216,6 +218,25 @@ let value = reopened.lens("x").at(5)?;
 ```
 
 The WAL replays on open, so the data survives a restart.
+
+## Step 9: export to numpy and pandas
+
+The series moves straight into the scientific Python stack. Numpy and pandas
+import lazily on first use.
+
+```python
+frame = temp.to_frame()          # DataFrame: start, end, value
+arr = temp.to_numpy()            # structured array: start, end, value
+x, y = temp.to_step()            # ax.step(x, y, where="post")
+
+# Bulk writes accept arrays, Series, DataFrames and plain sequences.
+temp.append_array([7200, 10800], [10800, 14400], [20.4, 20.6])
+```
+
+`to_frame` and `append_frame` are inverses, so `other.append_frame(frame)`
+rebuilds the same segments in another engine. A gap between segments becomes
+one NaN in `to_step`, which breaks the plotted line. The full round trip,
+including the matplotlib plot, is in `examples/interop.py`.
 
 ## What to read next
 

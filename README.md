@@ -20,6 +20,7 @@ You call typed functions.
 - **Composable lenses:** base lenses store data, derived lenses evaluate lazily, materialised lenses refresh on write.
 - **Embeddable:** zero runtime dependencies in the default Rust build.
 - **Multi-dimensional:** a lens can have several axes, with valid time as axis 0.
+- **Python interop:** dtype objects or numpy dtypes in, numpy arrays, pandas DataFrames and matplotlib step points out. No hard dependencies.
 - **Verified:** Verus proofs and Hegel property tests enforce the core invariants.
 
 ## Python quick start
@@ -32,7 +33,7 @@ uv pip install taudb
 import tau
 
 engine = tau.Tau()                 # in-memory engine with a default database
-temp = engine.create_lens("temp", float)
+temp = engine.create_lens("temp", float)   # or tau.DType.FLOAT, "float", numpy.float64
 temp.append(0, 3600, 18.5)
 
 print(temp.at(1800))                # 18.5
@@ -42,6 +43,22 @@ temp.append(0, 3600, 20.0)          # a correction
 print(temp.at(1800))                # 20.0
 print(temp.at(1800, as_of=1))       # None: as_of predates both writes
 ```
+
+### NumPy, pandas and matplotlib
+
+Every lens moves data in and out of the scientific Python stack. The exports
+import numpy or pandas lazily, so install only what you use.
+
+```python
+temp.append_array([0, 3600], [3600, 7200], [18.5, 21.0])   # arrays or Series
+temp.append_frame(frame)                # DataFrame with start, end, value
+
+arr = temp.to_numpy()                   # structured array: start, end, value
+frame = temp.to_frame()                 # DataFrame: start, end, value
+x, y = temp.to_step()                   # matplotlib: ax.step(x, y, where="post")
+```
+
+`examples/interop.py` runs the whole round trip, including an optional plot.
 
 ## Rust quick start
 

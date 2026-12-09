@@ -3,6 +3,36 @@
 //! The module is a typed, Pythonic wrapper over `libtau`. Operations are
 //! direct method calls, not SQL strings. Results are Python-native types.
 //! Errors are [`TauError`].
+//!
+//! ```python
+//! import tau
+//!
+//! engine = tau.Tau()
+//! temp = engine.create_lens("temp", float)
+//! temp.append(0, 3600, 18.5)
+//! assert temp.at(1800) == 18.5
+//! ```
+//!
+//! # Dtypes
+//!
+//! `create_lens(name, dtype)` requires a dtype. One coercion accepts
+//! `tau.DType.FLOAT`, the builtin `float`, the name `"float"`, or a numpy
+//! dtype such as `numpy.float64`, and likewise for `int`, `str` and `bool`.
+//! Numpy is imported only when another form does not match.
+//!
+//! # numpy, pandas and matplotlib
+//!
+//! The core module has no third-party imports. Each export imports its
+//! library lazily on first call:
+//!
+//! - `Lens.to_numpy()` returns a structured array with `start`, `end` and
+//!   `value` fields. Bounds default to the full time axis.
+//! - `Lens.to_frame()` returns a pandas `DataFrame` with the same columns.
+//! - `Lens.to_step()` returns `(x, y)` for `ax.step(x, y, where="post")`.
+//!   A gap between segments inserts one NaN so the line breaks.
+//! - `Lens.append_array()` and `Lens.append_frame()` bulk-load parallel
+//!   arrays or a dataframe as one atomic layer. They convert through
+//!   `tolist()`, so they need no imports at all.
 
 use std::path::PathBuf;
 use std::sync::Arc;
