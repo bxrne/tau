@@ -38,7 +38,7 @@ WAL.unlink(missing_ok=True)
 kernel = tau.Tau.open_disk(str(DATA))
 kernel.create_database("readings")
 kernel.use_database("readings")
-temp = kernel.create_lens("temp", "float")
+temp = kernel.create_lens("temp", float)
 for start, end, value in readings():
     temp.append(start, end, value)
 
@@ -56,7 +56,7 @@ del temp, kernel
 # WAL kernel: a single `default` database, durable through one log file.
 # Smaller footprint than the disk backend; good for one lens set.
 kernel = tau.Tau.open_wal(str(WAL))
-temp = kernel.create_lens("temp", "float")
+temp = kernel.create_lens("temp", float)
 for start, end, value in readings():
     temp.append(start, end, value)
 

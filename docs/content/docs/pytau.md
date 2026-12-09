@@ -49,7 +49,7 @@ not replace the built extension.
 import tau
 
 engine = tau.Tau()                 # in-memory engine with a default database
-temp = engine.create_lens("temp", "float")
+temp = engine.create_lens("temp", float)
 temp.append(0, 3600, 18.5)
 
 print(temp.at(1800))                # 18.5
@@ -87,16 +87,17 @@ interleave; single-database engines are race-free.
 A `Lens` is a handle to one named lens.
 
 ```python
-temp = engine.create_lens("temp", "float")        # base
-grid = engine.create_lens_nd("grid", "int", ["time", "device"])
-f = engine.derive("f", temp * 1.8 + 32.0)          # lazy
-m = engine.xderive("m", temp * 2, (0, 100))        # materialised
-same = engine["temp"]                             # by name
+temp = engine.create_lens("temp", float)           # base
+grid = engine.create_lens_nd("grid", int, ["time", "device"])
+f = engine.derive("f", temp * 1.8 + 32.0)           # lazy
+m = engine.xderive("m", temp * 2, (0, 100))         # materialised
+same = engine["temp"]                               # by name
 ```
 
-Lens methods: `name`, `expr`, `append`, `append_batch`, `append_nd`,
-`copy_csv`, `at`, `at_nd`, `range`, `range_nd`, `reduce`, `min`, `max`, `avg`,
-`sum`, `count`, `min_over`, `max_over`, `avg_over`, `sum_over`, `count_over`,
+Lens methods: `name`, `expr`, `append`, `append_batch`, `append_array`,
+`append_frame`, `append_nd`, `copy_csv`, `at`, `at_nd`, `range`, `range_nd`,
+`to_numpy`, `to_frame`, `to_step`, `reduce`, `min`, `max`, `avg`, `sum`,
+`count`, `min_over`, `max_over`, `avg_over`, `sum_over`, `count_over`,
 `history`, `set_ttl`, `unset_ttl`, `set_compact`, `unset_compact`, `drop`.
 
 Only a base lens accepts a write. A write through a derived lens raises
@@ -110,11 +111,20 @@ Only a base lens accepts a write. A write through a derived lens raises
 ## Values and types
 
 A value is `int`, `float`, `str`, `bool` or `None`. A base lens declares one
-type: `"int"`, `"float"`, `"str"` or `"bool"`. `None` is accepted by every
-type. `bool` is checked before `int`, because Python `bool` is a subclass of
-`int`. Numpy scalars (`numpy.int64`, `numpy.float64`, `numpy.bool_`,
-`numpy.str_`) are accepted anywhere a value is accepted, and results come back
-as ordinary Python scalars.
+dtype through the required `dtype` argument. Accepted forms:
+
+- `tau.DType.INT`, `tau.DType.FLOAT`, `tau.DType.STR`, `tau.DType.BOOL`.
+- The builtin types `int`, `float`, `str`, `bool`.
+- The names `"int"`, `"float"`, `"str"`, `"bool"`.
+- Numpy dtypes, scalar types and dtype names, such as `numpy.float64`,
+  `numpy.dtype("int64")` and `"float64"`. Numpy is imported lazily, only when
+  another form does not match.
+
+`DType` has a `name` property with the short lowercase tag. `None` is accepted
+by every dtype. `bool` is checked before `int`, because Python `bool` is a
+subclass of `int`. Numpy scalars (`numpy.int64`, `numpy.float64`,
+`numpy.bool_`, `numpy.str_`) are accepted anywhere a value is accepted, and
+results come back as ordinary Python scalars.
 
 ## Reads
 
@@ -142,12 +152,48 @@ temp.history()                        # [LayerInfo, ...]
 ```python
 temp.append(0, 3600, 18.5)
 temp.append_batch([(0, 3600, 18.5), (3600, 7200, 21.0)])
+temp.append_array([0, 3600], [3600, 7200], [18.5, 21.0])
+temp.append_frame(frame)                            # start, end, value columns
 grid.append_nd([([(0, 100), (0, 10)], 1.0)])
 temp.copy_csv("readings.csv")
 ```
 
 A batch is one atomic layer. The intervals must not overlap, and each must
-have `start < end`. A violation writes nothing.
+have `start < end`. A violation writes nothing. `append_array` takes parallel
+arrays of starts, ends and values of equal length. `append_frame` reads the
+`start`, `end` and `value` columns of a dataframe; pass `start=`, `end=` or
+`value=` to use other column names.
+
+## NumPy, pandas and matplotlib
+
+The core module has no third-party imports. Each export imports its library
+lazily on first call, so install the library you use:
+
+```sh
+uv pip install numpy pandas matplotlib
+```
+
+```python
+arr = temp.to_numpy()             # structured array: start, end, value
+arr = temp.to_numpy(0, 3600)      # bounded
+frame = temp.to_frame()           # DataFrame: start, end, value
+x, y = temp.to_step()             # points for a step plot
+
+import matplotlib.pyplot as plt
+fig, ax = plt.subplots()
+ax.step(x, y, where="post")
+```
+
+Bounds default to the full time axis. In `to_numpy`, `start` and `end` are
+`<i8`; the `value` dtype is inferred from the non-null values (`<f8`, `<i8`,
+`?` or object). A `None` in a float column becomes NaN; other columns with a
+null, and empty or all-null exports, use object. In `to_step`, a gap between
+segments inserts one NaN so the line breaks instead of interpolating across
+the gap.
+
+`append_array` and `append_frame` need no imports: they convert arguments
+through `tolist()` when available, so numpy arrays, pandas Series, DataFrames
+and plain sequences all work.
 
 ## Expressions
 

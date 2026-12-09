@@ -32,7 +32,7 @@ uv pip install taudb
 import tau
 
 engine = tau.Tau()                 # in-memory engine with a default database
-temp = engine.create_lens("temp", "float")
+temp = engine.create_lens("temp", float)
 temp.append(0, 3600, 18.5)
 
 print(temp.at(1800))                # 18.5

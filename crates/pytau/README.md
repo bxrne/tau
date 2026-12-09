@@ -8,7 +8,7 @@ a typed wrapper over `libtau`.
 import tau
 
 engine = tau.Tau()                    # in-memory engine with a default database
-temp = engine.create_lens("temp", "float")
+temp = engine.create_lens("temp", float)
 temp.append(0, 3600, 18.5)
 
 print(temp[1800])                     # 18.5   (lens[t] is lens.at(t))
@@ -23,6 +23,24 @@ temp.range(0, 7200, where=temp > 18.0, limit=10)
 Operations are direct API calls, not SQL strings. Statement errors raise
 `tau.TauError`. Storage errors raise `OSError`. The full surface is in
 `tau.pyi`.
+
+## Dtypes and array interoperability
+
+`create_lens(name, dtype)` requires a dtype and accepts `tau.DType.FLOAT`, the
+builtin `float`, the name `"float"`, or a numpy dtype such as `numpy.float64`.
+The same forms work for `int`, `str` and `bool`.
+
+Numpy, pandas and matplotlib interoperate without becoming dependencies:
+
+- `lens.to_numpy()` returns a structured array with `start`, `end`, `value`.
+- `lens.to_frame()` returns a pandas DataFrame with the same columns.
+- `lens.to_step()` returns `(x, y)` for `ax.step(x, y, where="post")`.
+- `lens.append_array(start, end, values)` appends parallel arrays as one layer.
+- `lens.append_frame(frame)` appends a dataframe with `start`, `end`, `value`
+  columns as one layer.
+
+Exports import numpy or pandas lazily on first call. Appends convert through
+`tolist()`, so they need no imports at all.
 
 Runnable feature tours live in `examples/` at the repository root:
 `memory.py`, `durable.py`, `weather.py` and `finance.py`.

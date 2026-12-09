@@ -17,7 +17,7 @@ import tau
 engine = tau.Tau()
 engine.create_database("weather")
 engine.use_database("weather")
-temp_c = engine.create_lens("temp_c", "float")
+temp_c = engine.create_lens("temp_c", float)
 
 # Pin the clock: every write below gets a known transaction time.
 engine.set_fixed_clock_ms(1_000)

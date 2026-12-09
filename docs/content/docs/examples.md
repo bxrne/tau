@@ -25,7 +25,7 @@ import tau
 engine = tau.Tau()
 engine.create_database("fleet")
 engine.use_database("fleet")
-temp = engine.create_lens("temp_c", "float")
+temp = engine.create_lens("temp_c", float)
 
 temp.append_batch([(0, 60, 21.4), (60, 120, 21.9), (120, 180, 22.3)])
 temp.append(0, 120, 22.9)          # the recalibration correction
@@ -70,8 +70,8 @@ Python:
 
 ```python
 engine = tau.Tau()
-p99 = engine.create_lens("http_p99_ms", "int")
-errors = engine.create_lens("error_rate", "float")
+p99 = engine.create_lens("http_p99_ms", int)
+errors = engine.create_lens("error_rate", float)
 
 p99.append_batch([(0, 60, 180), (60, 120, 240), (120, 180, 210)])
 errors.append_batch([(0, 60, 0.002), (60, 120, 0.015), (120, 180, 0.004)])
@@ -110,7 +110,7 @@ Python:
 
 ```python
 engine = tau.Tau()
-px = engine.create_lens("px", "float")
+px = engine.create_lens("px", float)
 
 engine.set_fixed_clock_ms(1_000)
 px.append(0, 3600, 100.0)
@@ -144,7 +144,7 @@ Python:
 
 ```python
 engine = tau.Tau()
-quote = engine.create_lens_nd("quote", "float", ["time", "instrument", "venue"])
+quote = engine.create_lens_nd("quote", float, ["time", "instrument", "venue"])
 quote.append_nd([
     ([(0, 3600), (1, 2), (10, 20)], 100.0),
     ([(0, 3600), (2, 3), (10, 20)], 250.5),
@@ -170,7 +170,7 @@ let price = quote.at_nd(&[1800, 1, 15], None)?;
 
 ```python
 engine = tau.Tau.open_wal("tau.wal")
-x = engine.create_lens("x", "int")
+x = engine.create_lens("x", int)
 x.append(0, 10, 42)
 del x, engine
 reopened = tau.Tau.open_wal("tau.wal")
@@ -195,7 +195,7 @@ untouched.
 ```python
 engine = tau.Tau.open_wal("tau.wal")
 engine.set_fixed_clock_ms(1_000)
-x = engine.create_lens("x", "int")
+x = engine.create_lens("x", int)
 engine.arm_wal_write_failure(1)
 try:
     x.append(0, 10, 1)

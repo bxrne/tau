@@ -22,9 +22,9 @@ MS = 1_000
 engine = tau.Tau()
 engine.create_database("market")
 engine.use_database("market")
-aapl = engine.create_lens("aapl", "float")
-msft = engine.create_lens("msft", "float")
-desk = engine.create_lens("desk", "int")
+aapl = engine.create_lens("aapl", float)
+msft = engine.create_lens("msft", float)
+desk = engine.create_lens("desk", int)
 
 engine.set_fixed_clock_ms(OPEN * MS)
 

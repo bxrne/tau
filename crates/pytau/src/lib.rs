@@ -10,7 +10,7 @@ use std::sync::Arc;
 use libtau::{AggFunc, BinOp, ExecError, Expr, Tau, Type, UnOp, Value};
 use pyo3::exceptions::{PyOSError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyFloat, PyInt, PyList, PySlice, PyString};
+use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PySlice, PyString};
 
 pyo3::create_exception!(tau, TauError, pyo3::exceptions::PyException);
 
@@ -32,13 +32,65 @@ fn io_err(e: std::io::Error) -> PyErr {
     PyOSError::new_err(e.to_string())
 }
 
-/// Parse a type name: `int`, `float`, `str` or `bool`.
-fn parse_type(name: &str) -> PyResult<Type> {
-    Type::parse(name).ok_or_else(|| {
-        PyValueError::new_err(format!(
-            "unknown type: {name}. Must be one of: int, float, str, bool"
-        ))
-    })
+/// Resolve a dtype specification to a Tau [`Type`].
+///
+/// Accepted forms: a [`PyDType`], the builtin types `int`, `float`, `str` and
+/// `bool`, the names `"int"`, `"float"`, `"str"` and `"bool"`, and numpy
+/// dtypes or scalar types such as `numpy.float64`. Numpy is imported lazily,
+/// only when none of the dependency-free forms match.
+fn coerce_dtype(obj: &Bound<'_, PyAny>) -> PyResult<Type> {
+    if let Ok(dt) = obj.extract::<PyRef<'_, PyDType>>() {
+        return Ok(dt.inner);
+    }
+    let py = obj.py();
+    if obj.is(py.get_type::<PyBool>().as_any()) {
+        return Ok(Type::Bool);
+    }
+    if obj.is(py.get_type::<PyInt>().as_any()) {
+        return Ok(Type::Int);
+    }
+    if obj.is(py.get_type::<PyFloat>().as_any()) {
+        return Ok(Type::Float);
+    }
+    if obj.is(py.get_type::<PyString>().as_any()) {
+        return Ok(Type::Str);
+    }
+    let name = obj.extract::<String>().ok();
+    if let Some(n) = &name
+        && let Some(ty) = Type::parse(n)
+    {
+        return Ok(ty);
+    }
+    match dtype_from_numpy(obj) {
+        Ok(ty) => Ok(ty),
+        Err(_) => match name {
+            Some(n) => Err(PyValueError::new_err(format!(
+                "unknown dtype: {n}. Must be one of: int, float, str, bool"
+            ))),
+            None => Err(PyTypeError::new_err(format!(
+                "cannot interpret {} as a tau dtype",
+                obj.get_type().name()?
+            ))),
+        },
+    }
+}
+
+/// Resolve a numpy dtype, scalar type or dtype name to a Tau [`Type`].
+///
+/// Imports numpy on every call; callers use this only as a fallback.
+fn dtype_from_numpy(obj: &Bound<'_, PyAny>) -> PyResult<Type> {
+    let np = PyModule::import(obj.py(), "numpy")?;
+    let dtype = np.getattr("dtype")?.call1((obj,))?;
+    let kind = dtype.getattr("kind")?.extract::<String>()?;
+    match kind.as_str() {
+        "i" | "u" => Ok(Type::Int),
+        "f" => Ok(Type::Float),
+        "b" => Ok(Type::Bool),
+        "U" | "S" => Ok(Type::Str),
+        _ => Err(PyValueError::new_err(format!(
+            "unsupported numpy dtype kind: {kind}. Must be one of: int, float, str, bool"
+        ))),
+    }
 }
 
 /// Parse an aggregate name: `min`, `max`, `avg`, `sum` or `count`.
@@ -129,6 +181,83 @@ fn layers_to_py(py: Python<'_>, layers: Vec<libtau::LayerInfo>) -> PyResult<Py<P
         list.append(info)?;
     }
     Ok(list.unbind().into_any())
+}
+
+/// Declared value type of a base lens: `DType.INT`, `DType.FLOAT`,
+/// `DType.STR` or `DType.BOOL`.
+///
+/// The constants are attached to the class in the module initialiser. Anywhere
+/// a dtype is accepted, the builtin types and their names work too.
+#[pyclass(name = "DType", frozen)]
+#[derive(Clone, Copy)]
+struct PyDType {
+    inner: Type,
+}
+
+#[pymethods]
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "PyO3 methods borrow the receiver"
+)]
+impl PyDType {
+    /// Short lowercase tag: `int`, `float`, `str` or `bool`.
+    #[getter]
+    const fn name(&self) -> &'static str {
+        self.inner.as_str()
+    }
+
+    fn __repr__(&self) -> String {
+        let variant = match self.inner {
+            Type::Int => "INT",
+            Type::Float => "FLOAT",
+            Type::Str => "STR",
+            Type::Bool => "BOOL",
+        };
+        format!("DType.{variant}")
+    }
+
+    const fn __str__(&self) -> &'static str {
+        self.inner.as_str()
+    }
+}
+
+/// Numpy dtype string for the value field of a structured export.
+///
+/// Float columns stay float so `None` becomes NaN. Other columns fall back to
+/// object when a null is present, because numpy cannot store `None` in an
+/// integer or boolean field. Strings are always object to avoid fixed-width
+/// truncation, and mixed or empty exports are object as well.
+fn numpy_value_dtype(segments: &[(i64, i64, Value)]) -> &'static str {
+    let mut kind: Option<Type> = None;
+    let mut has_null = false;
+    for (_, _, value) in segments {
+        match value.ty() {
+            Some(ty) => match kind {
+                None => kind = Some(ty),
+                Some(k) if k == ty => {}
+                Some(_) => return "O",
+            },
+            None => has_null = true,
+        }
+    }
+    match (kind, has_null) {
+        (Some(Type::Float), _) => "<f8",
+        (Some(Type::Int), false) => "<i8",
+        (Some(Type::Bool), false) => "?",
+        _ => "O",
+    }
+}
+
+/// Convert an array-like to a Python list through `tolist()` when present.
+///
+/// Numpy arrays and pandas Series expose `tolist()`. Plain sequences are used
+/// as they are, so no array library is imported.
+fn array_to_list<'py>(obj: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+    if obj.hasattr("tolist")? {
+        obj.call_method0("tolist")
+    } else {
+        Ok(obj.clone())
+    }
 }
 
 /// A composable temporal expression.
@@ -422,6 +551,60 @@ impl PyLens {
             .map_err(exec_err)
     }
 
+    /// Append parallel arrays of starts, ends and values as one layer.
+    ///
+    /// Accepts numpy arrays, pandas Series or plain sequences: each argument
+    /// is converted through `tolist()` when available, so no array library is
+    /// imported. The three arguments must have equal length.
+    fn append_array(
+        &self,
+        py: Python<'_>,
+        start: &Bound<'_, PyAny>,
+        end: &Bound<'_, PyAny>,
+        values: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        let starts: Vec<i64> = array_to_list(start)?.extract()?;
+        let ends: Vec<i64> = array_to_list(end)?.extract()?;
+        let values: Vec<Py<PyAny>> = array_to_list(values)?.extract()?;
+        if starts.len() != ends.len() || starts.len() != values.len() {
+            return Err(PyValueError::new_err(format!(
+                "append_array() needs equal lengths, got start={}, end={}, values={}",
+                starts.len(),
+                ends.len(),
+                values.len()
+            )));
+        }
+        let mut converted = Vec::with_capacity(starts.len());
+        for ((s, e), value) in starts.into_iter().zip(ends).zip(values.iter()) {
+            converted.push((s, e, py_to_value(value.bind(py))?));
+        }
+        let engine = Arc::clone(&self.engine);
+        let db = self.db.clone();
+        let name = self.name.clone();
+        py.detach(move || run_bound(&engine, db.as_deref(), &name, |l| l.append_batch(converted)))
+            .map_err(exec_err)
+    }
+
+    /// Append a dataframe with start, end and value columns as one layer.
+    ///
+    /// Column names default to `start`, `end` and `value` and are configurable.
+    /// Columns are read through `__getitem__` and `tolist()`, so a pandas
+    /// `DataFrame` works without pandas being imported here.
+    #[pyo3(signature = (frame, *, start = "start", end = "end", value = "value"))]
+    fn append_frame(
+        &self,
+        py: Python<'_>,
+        frame: &Bound<'_, PyAny>,
+        start: &str,
+        end: &str,
+        value: &str,
+    ) -> PyResult<()> {
+        let starts = frame.get_item(start)?;
+        let ends = frame.get_item(end)?;
+        let values = frame.get_item(value)?;
+        self.append_array(py, &starts, &ends, &values)
+    }
+
     /// Append N-dimensional orthotopes as one layer.
     fn append_nd(&self, py: Python<'_>, taus: Vec<NdRow<'_>>) -> PyResult<()> {
         let mut converted = Vec::with_capacity(taus.len());
@@ -522,6 +705,93 @@ impl PyLens {
             })
             .map_err(exec_err)?;
         segments_to_py(py, segs)
+    }
+
+    /// Range segments as a numpy structured array.
+    ///
+    /// The dtype has fields `start` and `end` (`<i8`) plus `value`, whose
+    /// dtype is inferred from the non-null values: `<f8`, `<i8`, `?` or
+    /// object. Empty and all-null exports use object. Bounds default to the
+    /// full time axis. Numpy is imported lazily on first use.
+    #[pyo3(signature = (start = None, end = None))]
+    fn to_numpy(
+        &self,
+        py: Python<'_>,
+        start: Option<i64>,
+        end: Option<i64>,
+    ) -> PyResult<Py<PyAny>> {
+        let segs = self.collect_range(py, start, end)?;
+        let value_dtype = numpy_value_dtype(&segs);
+        let rows = segments_to_py(py, segs)?;
+        let np = PyModule::import(py, "numpy")?;
+        let fields = PyList::new(
+            py,
+            [("start", "<i8"), ("end", "<i8"), ("value", value_dtype)],
+        )?;
+        let dtype = np.getattr("dtype")?.call1((fields,))?;
+        let array = np.getattr("array")?.call1((rows, dtype))?;
+        Ok(array.unbind())
+    }
+
+    /// Range segments as a pandas `DataFrame` with `start`, `end` and `value`
+    /// columns. Bounds default to the full time axis.
+    ///
+    /// Pandas is imported lazily on first use.
+    #[pyo3(signature = (start = None, end = None))]
+    fn to_frame(
+        &self,
+        py: Python<'_>,
+        start: Option<i64>,
+        end: Option<i64>,
+    ) -> PyResult<Py<PyAny>> {
+        let segs = self.collect_range(py, start, end)?;
+        let pd = PyModule::import(py, "pandas")?;
+        let starts = PyList::new(py, segs.iter().map(|(s, _, _)| *s))?;
+        let ends = PyList::new(py, segs.iter().map(|(_, e, _)| *e))?;
+        let values = PyList::empty(py);
+        for (_, _, v) in &segs {
+            values.append(value_to_py(py, Some(v)))?;
+        }
+        let data = PyDict::new(py);
+        data.set_item("start", starts)?;
+        data.set_item("end", ends)?;
+        data.set_item("value", values)?;
+        let frame = pd.getattr("DataFrame")?.call1((data,))?;
+        Ok(frame.unbind())
+    }
+
+    /// `(x, y)` points for a step plot of the range segments.
+    ///
+    /// Pass the result to `matplotlib.axes.Axes.step(x, y, where="post")`.
+    /// Each segment contributes its start and end; a gap between segments adds
+    /// one NaN so the line breaks instead of interpolating. No plotting or
+    /// array library is imported.
+    #[pyo3(signature = (start = None, end = None))]
+    fn to_step(
+        &self,
+        py: Python<'_>,
+        start: Option<i64>,
+        end: Option<i64>,
+    ) -> PyResult<(Py<PyList>, Py<PyList>)> {
+        let segs = self.collect_range(py, start, end)?;
+        let xs = PyList::empty(py);
+        let ys = PyList::empty(py);
+        let mut prev_end: Option<i64> = None;
+        for (s, e, v) in segs {
+            if let Some(pe) = prev_end
+                && s > pe
+            {
+                xs.append(pe)?;
+                ys.append(f64::NAN)?;
+            }
+            let value = value_to_py(py, Some(&v));
+            xs.append(s)?;
+            ys.append(value.clone_ref(py))?;
+            xs.append(e)?;
+            ys.append(value)?;
+            prev_end = Some(e);
+        }
+        Ok((xs.unbind(), ys.unbind()))
     }
 
     /// N-dimensional range scan with the remaining axes fixed.
@@ -699,6 +969,26 @@ impl PyLens {
         self.engine.lens(&self.name)
     }
 
+    /// Collect range segments, defaulting the bounds to the full time axis.
+    fn collect_range(
+        &self,
+        py: Python<'_>,
+        start: Option<i64>,
+        end: Option<i64>,
+    ) -> PyResult<Vec<(i64, i64, Value)>> {
+        let start = start.unwrap_or(i64::MIN);
+        let end = end.unwrap_or(i64::MAX);
+        let engine = Arc::clone(&self.engine);
+        let db = self.db.clone();
+        let name = self.name.clone();
+        py.detach(move || {
+            run_bound(&engine, db.as_deref(), &name, |l| {
+                l.range(start, end).collect()
+            })
+        })
+        .map_err(exec_err)
+    }
+
     /// Run a synchronous admin operation against the bound database.
     fn bound_admin<T>(
         &self,
@@ -870,19 +1160,28 @@ impl PyTau {
     }
 
     /// Create a 1-D base lens.
-    fn create_lens(&self, name: &str, ty: &str) -> PyResult<PyLens> {
-        let ty = parse_type(ty)?;
+    ///
+    /// `dtype` accepts `DType`, the builtin types `int`, `float`, `str` and
+    /// `bool`, their names, or a numpy dtype such as `numpy.float64`.
+    fn create_lens(&self, name: &str, dtype: &Bound<'_, PyAny>) -> PyResult<PyLens> {
+        let ty = coerce_dtype(dtype)?;
         self.inner.create_lens(name, ty).map_err(exec_err)?;
         Ok(self.lens(name))
     }
 
-    /// Create a multi-axis base lens.
+    /// Create a multi-axis base lens. `dtype` accepts the same forms as
+    /// [`create_lens`].
     #[expect(
         clippy::needless_pass_by_value,
         reason = "PyO3 extracts these owned containers from Python objects"
     )]
-    fn create_lens_nd(&self, name: &str, ty: &str, axes: Vec<String>) -> PyResult<PyLens> {
-        let ty = parse_type(ty)?;
+    fn create_lens_nd(
+        &self,
+        name: &str,
+        dtype: &Bound<'_, PyAny>,
+        axes: Vec<String>,
+    ) -> PyResult<PyLens> {
+        let ty = coerce_dtype(dtype)?;
         let axes_ref: Vec<&str> = axes.iter().map(String::as_str).collect();
         self.inner
             .create_lens_nd(name, ty, &axes_ref)
@@ -1006,6 +1305,16 @@ fn tau(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyExpr>()?;
     m.add_class::<PyLayerInfo>()?;
     m.add_class::<PyTransaction>()?;
+    m.add_class::<PyDType>()?;
+    let dtype = m.py().get_type::<PyDType>();
+    for (name, inner) in [
+        ("INT", Type::Int),
+        ("FLOAT", Type::Float),
+        ("STR", Type::Str),
+        ("BOOL", Type::Bool),
+    ] {
+        dtype.setattr(name, Py::new(m.py(), PyDType { inner })?)?;
+    }
     m.add("TauError", m.py().get_type::<TauError>())?;
     Ok(())
 }

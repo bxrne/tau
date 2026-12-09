@@ -17,8 +17,8 @@ CSV = Path(__file__).with_name("readings.csv")
 kernel = tau.Tau()
 kernel.create_database("capture")
 kernel.use_database("capture")
-cpu = kernel.create_lens("cpu", "int")
-temp = kernel.create_lens("temp", "float")
+cpu = kernel.create_lens("cpu", int)
+temp = kernel.create_lens("temp", float)
 
 with CSV.open(newline="") as f:
     for row in csv.DictReader(f):

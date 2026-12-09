@@ -21,7 +21,7 @@ Python:
 import tau
 
 engine = tau.Tau()
-temp = engine.create_lens("temperature", "float")
+temp = engine.create_lens("temperature", float)
 ```
 
 Rust:
@@ -196,7 +196,7 @@ from pathlib import Path
 with tempfile.TemporaryDirectory() as tmp:
     path = str(Path(tmp) / "tau.wal")
     engine = tau.Tau.open_wal(path)
-    x = engine.create_lens("x", "int")
+    x = engine.create_lens("x", int)
     x.append(0, 10, 42)
     del x, engine
     reopened = tau.Tau.open_wal(path)

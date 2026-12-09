@@ -1,6 +1,6 @@
 import types
 from collections.abc import Sequence
-from typing import Any, Literal, Protocol, TypeAlias, overload
+from typing import Any, ClassVar, Literal, Protocol, TypeAlias, overload
 
 from typing_extensions import Self
 
@@ -9,9 +9,26 @@ class _Numeric(Protocol):
     def __int__(self) -> int: ...
     def __float__(self) -> float: ...
 
+class _NpDType(Protocol):
+    """Matches numpy dtype objects without importing numpy."""
+    kind: str
+
 Scalar: TypeAlias = int | float | str | bool | None | _Numeric
-LensType: TypeAlias = Literal["int", "float", "str", "bool"]
+DTypeLike: TypeAlias = DType | type | str | _NpDType
 AggName: TypeAlias = Literal["min", "max", "avg", "sum", "count"]
+
+class DType:
+    """Declared value type of a base lens.
+
+    Anywhere a dtype is accepted, the builtin types `int`, `float`, `str` and
+    `bool`, their names, and numpy dtypes work too.
+    """
+    INT: ClassVar[DType]
+    FLOAT: ClassVar[DType]
+    STR: ClassVar[DType]
+    BOOL: ClassVar[DType]
+    @property
+    def name(self) -> str: ...
 
 class TauError(Exception):
     """A statement error raised by the engine."""
@@ -66,6 +83,30 @@ class Lens:
     def expr(self) -> Expr: ...
     def append(self, start: int, end: int, value: Scalar) -> None: ...
     def append_batch(self, taus: Sequence[tuple[int, int, Scalar]]) -> None: ...
+    def append_array(
+        self,
+        start: Sequence[int],
+        end: Sequence[int],
+        values: Sequence[Scalar],
+    ) -> None:
+        """Append parallel arrays of starts, ends and values as one layer.
+
+        Accepts numpy arrays, pandas Series or plain sequences, converted
+        through `tolist()` when available. Lengths must be equal.
+        """
+    def append_frame(
+        self,
+        frame: Any,
+        *,
+        start: str = ...,
+        end: str = ...,
+        value: str = ...,
+    ) -> None:
+        """Append a dataframe with start, end and value columns as one layer.
+
+        A pandas DataFrame works without pandas being imported: columns are
+        read through `__getitem__` and `tolist()`.
+        """
     def append_nd(self, taus: Sequence[tuple[Sequence[tuple[int, int]], Scalar]]) -> None: ...
     def copy_csv(self, path: str) -> None: ...
     def at(self, t: int, *, as_of: int | None = ..., layer_id: int | None = ...) -> Scalar:
@@ -85,6 +126,22 @@ class Lens:
         offset: int | None = ...,
     ) -> list[tuple[int, int, Scalar]]: ...
     def range_nd(self, start: int, end: int, fixed: Sequence[int]) -> list[tuple[int, int, Scalar]]: ...
+    def to_numpy(self, start: int | None = ..., end: int | None = ...) -> Any:
+        """Segments as a numpy structured array with start, end and value fields.
+
+        Bounds default to the full time axis. Requires numpy, imported lazily.
+        """
+    def to_frame(self, start: int | None = ..., end: int | None = ...) -> Any:
+        """Segments as a pandas DataFrame with start, end and value columns.
+
+        Bounds default to the full time axis. Requires pandas, imported lazily.
+        """
+    def to_step(self, start: int | None = ..., end: int | None = ...) -> tuple[list[int], list[Any]]:
+        """`(x, y)` points for `Axes.step(x, y, where="post")`.
+
+        Gaps between segments become NaN so the line breaks. No plotting or
+        array library is imported.
+        """
     def reduce(self, start: int, end: int, func: AggName) -> Scalar: ...
     def min(self, start: int, end: int) -> Scalar: ...
     def max(self, start: int, end: int) -> Scalar: ...
@@ -165,8 +222,8 @@ class Tau:
     def drop_database(self, name: str) -> None: ...
     def use_database(self, name: str) -> None: ...
     def lens(self, name: str) -> Lens: ...
-    def create_lens(self, name: str, ty: LensType) -> Lens: ...
-    def create_lens_nd(self, name: str, ty: LensType, axes: Sequence[str]) -> Lens: ...
+    def create_lens(self, name: str, dtype: DTypeLike) -> Lens: ...
+    def create_lens_nd(self, name: str, dtype: DTypeLike, axes: Sequence[str]) -> Lens: ...
     def derive(
         self, name: str, expr: Any, range: tuple[int, int] | None = ...
     ) -> Lens: ...
