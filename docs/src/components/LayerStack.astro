@@ -1,0 +1,209 @@
+---
+/*
+ * Signature figure: the same valid-time interval written twice.
+ * Orange is the current belief. Hatched grey is the belief it replaced.
+ * Hover or focus a query to light the layer that answers it.
+ */
+---
+
+<figure class="layer-stack">
+  <div class="layer-stack__head">
+    <span class="t-valid">valid time &rarr;</span>
+    <span class="t-tx">written_at &darr;</span>
+  </div>
+  <div class="layer-stack__lanes">
+    <div class="layer-stack__lane">
+      <span class="layer-stack__gen t-tx">day 1</span>
+      <span class="layer-stack__bar layer-stack__bar--old">
+        px.append(0, 3600, 100.4)<em>the 09:00 bar prints</em>
+      </span>
+    </div>
+    <div class="layer-stack__lane">
+      <span class="layer-stack__gen t-tx">day 2</span>
+      <span class="layer-stack__bar layer-stack__bar--new">
+        px.append(0, 3600, 100.0)<em>the exchange restates it</em>
+      </span>
+    </div>
+    <span class="layer-stack__probe" aria-hidden="true"><i>t&nbsp;=&nbsp;1800</i></span>
+  </div>
+  <div class="layer-stack__queries">
+    <span class="q q--now" tabindex="0">
+      <span class="q__prompt">&tau;:</span> px[1800] <span class="q__arrow">&rarr;</span>
+      <b>100.0</b><span class="q__note">today's truth; newest layer wins</span>
+    </span>
+    <span class="q q--asof" tabindex="0">
+      <span class="q__prompt">&tau;:</span> px.at(1800, as_of=day_1) <span class="q__arrow">&rarr;</span>
+      <b class="t-tx">100.4</b><span class="q__note">what you actually traded on</span>
+    </span>
+  </div>
+  <figcaption>
+    The same question has two answers, depending on which clock you ask. The
+    restated value stacks on top. The original is still there underneath.
+  </figcaption>
+</figure>
+
+<style>
+  .layer-stack {
+    --valid: #ff7a1a;
+    --valid-alpha: rgba(255, 122, 26, 0.14);
+    --tx: #9a9a9a;
+    --tx-alpha: rgba(154, 154, 154, 0.16);
+    --panel: #000000;
+    margin: 0;
+    border: 2px solid var(--sl-color-text);
+    background: var(--panel);
+    padding: 1.1rem 1.2rem 1.2rem;
+  }
+
+  :global([data-theme='light']) .layer-stack {
+    --valid: #e85d00;
+    --valid-alpha: rgba(232, 93, 0, 0.1);
+    --tx: #555555;
+    --tx-alpha: rgba(85, 85, 85, 0.14);
+    --panel: #ffffff;
+  }
+
+  .t-valid { color: var(--valid); }
+  .t-tx { color: var(--tx); }
+
+  .layer-stack__head {
+    display: flex;
+    justify-content: space-between;
+    font-size: 0.8rem;
+    letter-spacing: 0.08em;
+    margin-bottom: 0.9rem;
+  }
+
+  .layer-stack__lanes {
+    position: relative;
+    display: grid;
+    gap: 10px;
+  }
+
+  .layer-stack__lane {
+    display: grid;
+    grid-template-columns: 3.5rem 1fr;
+    align-items: stretch;
+    gap: 10px;
+  }
+
+  .layer-stack__gen {
+    font-size: 0.8rem;
+    align-self: center;
+    text-align: right;
+  }
+
+  .layer-stack__bar {
+    display: block;
+    padding: 0.55rem 0.8rem;
+    font-size: 0.9rem;
+    font-family: var(--sl-font-mono);
+    border: 1px solid var(--sl-color-hairline-light);
+    transition: border-color 0.15s ease, box-shadow 0.15s ease, opacity 0.15s ease;
+  }
+
+  .layer-stack__bar em {
+    display: block;
+    font-family: var(--sl-font);
+    font-style: normal;
+    font-size: 0.78rem;
+    color: var(--sl-color-gray-2);
+    margin-top: 2px;
+  }
+
+  .layer-stack__bar--old {
+    color: var(--tx);
+    background: repeating-linear-gradient(
+      45deg,
+      transparent 0,
+      transparent 6px,
+      var(--tx-alpha) 6px,
+      var(--tx-alpha) 7px
+    );
+    border: 1px dashed var(--tx);
+  }
+
+  .layer-stack__bar--new {
+    color: var(--valid);
+    background: var(--valid-alpha);
+    border: 2px solid var(--valid);
+    font-weight: 700;
+  }
+
+  .layer-stack__probe {
+    position: absolute;
+    top: -6px;
+    bottom: -6px;
+    left: calc(3.5rem + 10px + 46%);
+    border-left: 2px dashed var(--valid);
+    pointer-events: none;
+  }
+
+  .layer-stack__probe i {
+    position: absolute;
+    top: -1.1rem;
+    left: 6px;
+    font-style: normal;
+    font-size: 0.72rem;
+    color: var(--sl-color-gray-2);
+    white-space: nowrap;
+  }
+
+  .layer-stack__queries {
+    display: grid;
+    gap: 6px;
+    margin-top: 1.2rem;
+    padding-top: 0.9rem;
+    border-top: 1px solid var(--sl-color-hairline-light);
+    font-size: 0.9rem;
+  }
+
+  .q {
+    display: block;
+    padding: 4px 6px;
+    font-family: var(--sl-font-mono);
+  }
+
+  .q:focus-visible {
+    outline: 2px solid var(--valid);
+    outline-offset: 2px;
+  }
+
+  .q__prompt, .q__arrow { color: var(--sl-color-gray-2); }
+
+  .q__note {
+    display: block;
+    font-family: var(--sl-font);
+    font-size: 0.78rem;
+    color: var(--sl-color-gray-2);
+    margin: 1px 0 0 1.4rem;
+  }
+
+  .q--now b { color: var(--valid); font-weight: 600; }
+  .q--asof b { font-weight: 600; }
+  .q--now:hover, .q--now:focus-visible { background: var(--valid-alpha); }
+  .q--asof:hover, .q--asof:focus-visible { background: var(--tx-alpha); }
+
+  .layer-stack:has(.q--now:hover) .layer-stack__bar--new,
+  .layer-stack:has(.q--now:focus-visible) .layer-stack__bar--new {
+    box-shadow: 0 0 0 2px var(--valid);
+  }
+
+  .layer-stack:has(.q--asof:hover) .layer-stack__bar--old,
+  .layer-stack:has(.q--asof:focus-visible) .layer-stack__bar--old {
+    border-color: var(--tx);
+    box-shadow: 0 0 0 2px var(--tx);
+    opacity: 1;
+  }
+
+  .layer-stack:has(.q--asof:hover) .layer-stack__bar--new,
+  .layer-stack:has(.q--asof:focus-visible) .layer-stack__bar--new {
+    opacity: 0.45;
+  }
+
+  .layer-stack figcaption {
+    margin-top: 0.9rem;
+    font-size: 0.9rem;
+    color: var(--sl-color-gray-2);
+  }
+</style>

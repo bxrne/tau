@@ -1,0 +1,145 @@
+---
+title: Tau
+description: Tau is an embeddable bitemporal time-series engine for Rust and Python. Corrections are appends; nothing is overwritten.
+tableOfContents: false
+head:
+  - tag: title
+    content: "Tau: embeddable bitemporal time-series engine"
+---
+
+import { Card, CardGrid, LinkCard, Tabs, TabItem } from '@astrojs/starlight/components';
+import LayerStack from '../../components/LayerStack.astro';
+
+<h1 class="landing-hero-statement">Embeddable. Bitemporal. Immutable.</h1>
+
+<p class="landing-hero-tagline">Tau is a time-series engine you embed in Rust or Python. Values are asserted over intervals of valid time and every correction is a new layer, so a query can be answered as of any past belief. Lenses compose by expression: derive a signal lazily, or materialise it and refresh it on write.</p>
+
+<p class="landing-hero-actions">
+  <a class="tau-button tau-button--primary" href="/quickstart/">Get started &rarr;</a>
+  <a class="tau-button" href="/tutorial/">Read the tutorial</a>
+</p>
+
+<LayerStack />
+
+<section class="landing-section">
+<p class="landing-eyebrow">01 · Two clocks</p>
+
+## Two clocks, kept separate
+
+Most stores assume a measurement is final once written. Restated prices overwrite the original and a backtest cannot tell. Tau stores when a fact was true and when the engine learned it, and it never edits a layer.
+
+<CardGrid>
+  <Card title="Valid time">
+    When a fact was true in the world. The half-open interval `[start, end)` that `at`, `range` and `reduce` query.
+  </Card>
+  <Card title="Transaction time">
+    When the engine learned the fact. Stamped on every append. Rewound with `as_of` and audited with `history`.
+  </Card>
+</CardGrid>
+</section>
+
+<section class="landing-section">
+<p class="landing-eyebrow">02 · Compose</p>
+
+## Lenses compose by expression
+
+A lens can be an expression over other lenses. Derived lenses evaluate at query time. Materialised lenses compute eagerly and refresh when a source lens is corrected. Chain them: raw quotes feed a mid and a spread, a rolling window feeds a signal, and the signal materialises.
+
+<Tabs syncKey="language">
+<TabItem label="Python">
+
+```python
+px = engine.create_lens("px", float)
+bid = engine.create_lens("bid", float)
+ask = engine.create_lens("ask", float)
+
+mid = engine.derive("mid", (bid + ask) / 2.0)             # lazy
+spread = engine.derive("spread", ask - bid)                # lazy
+px_5m = engine.derive("px_5m", px.avg_over(-300, 0))       # rolling window
+signal = engine.xderive("px_signal", px.avg_over(-300, 0), (0, 7200))  # materialised
+```
+
+</TabItem>
+<TabItem label="Rust">
+
+```rust
+let px = engine.create_lens("px", Type::Float)?;
+let bid = engine.create_lens("bid", Type::Float)?;
+let ask = engine.create_lens("ask", Type::Float)?;
+
+let mid = engine.derive("mid", (bid.expr() + ask.expr()) / 2.0, None)?;
+let spread = engine.derive("spread", ask.expr() - bid.expr(), None)?;
+let px_5m = engine.derive("px_5m", px.avg_over(-300, 0), None)?;
+let signal = engine.xderive("px_signal", px.avg_over(-300, 0), Some((0, 7200)))?;
+```
+
+</TabItem>
+</Tabs>
+
+Correct a quote and `mid`, `spread` and `px_5m` answer with the corrected value. `px_signal` refreshes when `px` is written to. Ask any of them as of a past write and the expression resolves against the layers that existed then.
+
+A lens can also carry extra axes besides valid time: instrument, venue, region. Axis 0 is always valid time and the rest filter the query, so time travel works the same at every stage of a composition.
+</section>
+
+<section class="landing-section">
+<p class="landing-eyebrow">03 · Embed</p>
+
+## A library, not a service
+
+There is no server to run and no query language to learn. Embed `libtau` in Rust or `tau` in Python. The Python distribution is `taudb` and the import name is `tau`.
+
+<Tabs syncKey="language">
+<TabItem label="Python">
+
+```bash
+uv pip install taudb
+```
+
+```python
+import tau
+
+engine = tau.Tau()
+temp = engine.create_lens("temp", float)
+temp.append(0, 3600, 18.5)
+temp.append(0, 3600, 20.0)  # a correction
+
+print(temp[1800])            # 20.0
+print(temp.at(1800, as_of=1))  # None; as_of predates both writes
+```
+
+</TabItem>
+<TabItem label="Rust">
+
+```bash
+cargo add libtau
+```
+
+```rust
+use libtau::{Tau, Type};
+
+let engine = Tau::in_memory();
+let temp = engine.create_lens("temp", Type::Float)?;
+temp.append(0, 3600, 18.5)?;
+let value = temp.at(1800)?;
+```
+
+</TabItem>
+</Tabs>
+</section>
+
+<section class="landing-section">
+<p class="landing-eyebrow">04 · Explore</p>
+
+## The rest of the site
+
+<CardGrid>
+  <LinkCard title="Quickstart" href="/quickstart/" description="Install Tau and record a first correction. Five minutes, Python or Rust." />
+  <LinkCard title="Tutorial" href="/tutorial/" description="Record a correction and query the past, step by step in Python and Rust." />
+  <LinkCard title="Concepts" href="/concepts/overview/" description="Intervals, layers and lenses. The data model, without the storage." />
+  <LinkCard title="Python Reference" href="/python/" description="Every method of the tau module: reads, writes, transactions, persistence and exports." />
+  <LinkCard title="Rust Reference" href="/rust/" description="Every method of libtau: the same engine, called from Rust." />
+  <LinkCard title="Examples" href="/examples/" description="Short snippets for telemetry, observability, backtesting and persistence." />
+</CardGrid>
+
+Tau is open source under the [Apache-2.0 license](https://github.com/bxrne/tau/blob/master/LICENSE).
+</section>

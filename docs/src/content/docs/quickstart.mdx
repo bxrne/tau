@@ -1,0 +1,138 @@
+---
+title: Quickstart
+description: Install Tau in Python or Rust. Record a reading, correct it and ask what the engine believed before the correction.
+---
+
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+Five minutes. Install Tau, write a reading, correct it, then ask for the old reading back. That is the whole loop and everything else in Tau is an elaboration on it. The [Tutorial](/tutorial/) works through the same story with transactions, derived lenses and persistence.
+
+:::note[You need]
+Python 3.10 or newer with [uv](https://docs.astral.sh/uv/), or a current Rust toolchain. Pick one language and read through its tabs; the two paths do the same job.
+:::
+
+## Install
+
+<Tabs syncKey="language">
+<TabItem label="Python">
+
+```sh
+uv pip install taudb
+```
+
+The distribution is `taudb`. The import name is `tau`.
+
+</TabItem>
+<TabItem label="Rust">
+
+```sh
+cargo add libtau
+```
+
+</TabItem>
+</Tabs>
+
+## Record a reading
+
+<Tabs syncKey="language">
+<TabItem label="Python">
+
+```python
+import tau
+
+engine = tau.Tau()
+temp = engine.create_lens("temp", float)
+temp.append(0, 3600, 18.5)
+
+print(temp[1800])       # 18.5
+print(temp[0:3600])     # [(0, 3600, 18.5)]
+```
+
+</TabItem>
+<TabItem label="Rust">
+
+```rust
+use libtau::{Tau, Type};
+
+let engine = Tau::in_memory();
+let temp = engine.create_lens("temp", Type::Float)?;
+temp.append(0, 3600, 18.5)?;
+let value = temp.at(1800)?;
+```
+
+</TabItem>
+</Tabs>
+
+`create_lens` declares a base lens. Axis 0 is valid time and timestamps are opaque `i64` values; this page uses seconds. Python also accepts `tau.DType.FLOAT`, `"float"` or a NumPy dtype for the same declaration.
+
+## Correct it
+
+Append again over the same interval. The second append is a new layer and the newest layer wins; the first layer is untouched.
+
+<Tabs syncKey="language">
+<TabItem label="Python">
+
+```python
+temp.append(0, 3600, 20.0)  # a correction
+
+print(temp[1800])           # 20.0
+```
+
+</TabItem>
+<TabItem label="Rust">
+
+```rust
+temp.append(0, 3600, 20.0)?;
+let value = temp.at(1800)?;
+```
+
+</TabItem>
+</Tabs>
+
+## Ask what you believed
+
+Pin the clock so the two writes get distinct transaction stamps. Then `as_of` rewinds transaction time and returns the older belief.
+
+<Tabs syncKey="language">
+<TabItem label="Python">
+
+```python
+engine.set_fixed_clock_ms(1_000)
+temp.append(0, 3600, 18.5)
+engine.set_fixed_clock_ms(2_000)
+temp.append(0, 3600, 20.0)
+
+print(temp.at(1800))                  # 20.0
+print(temp.at(1800, as_of=1_500))     # 18.5
+
+engine.set_fixed_clock_ms(None)       # back to the system clock
+```
+
+</TabItem>
+<TabItem label="Rust">
+
+```rust
+engine.clock().set_fixed_now_ms(1_000);
+temp.append(0, 3600, 18.5)?;
+engine.clock().set_fixed_now_ms(2_000);
+temp.append(0, 3600, 20.0)?;
+
+let now = temp.at(1800)?;
+let past = temp.at_as_of(1800, 1_500)?;
+engine.clock().clear_fixed();
+```
+
+</TabItem>
+</Tabs>
+
+:::tip
+`history()` lists the layers that survive on a lens. Compaction removes redundant layers inside a transaction-time generation and never merges generations, so `as_of` stays exact after compaction.
+:::
+
+## Next steps
+
+- [Tutorial](/tutorial/): the same correction story with derived lenses, a transaction and persistence.
+- [Overview](/concepts/overview/): intervals, layers and lenses in depth.
+- [Python Reference](/python/): every method of the `tau` module.
+- [Rust Reference](/rust/): every method of `libtau`.
+- [Examples](/examples/): copy-paste snippets for common workloads.

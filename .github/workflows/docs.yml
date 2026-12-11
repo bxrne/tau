@@ -5,7 +5,6 @@ on:
     branches: [master]
     paths:
       - "docs/**"
-      - ".gitmodules"
       - ".github/workflows/docs.yml"
   workflow_dispatch:
 
@@ -21,24 +20,24 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: recursive
 
-      - name: Install Zola
-        env:
-          ZOLA_VERSION: "0.22.1"
-        run: |
-          curl -fsSLo zola.tar.gz "https://github.com/getzola/zola/releases/download/v${ZOLA_VERSION}/zola-v${ZOLA_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
-          tar -xzf zola.tar.gz
-          sudo install -m 755 zola /usr/local/bin/zola
-          zola --version
+      - name: Install Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: docs/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+        working-directory: docs
 
       - name: Build site
-        run: zola build
+        run: npm run build
         working-directory: docs
 
       - name: Deploy to Cloudflare Pages
-        run: npx --yes wrangler@4 pages deploy docs/public --project-name tau-docs --branch master
+        run: npx --yes wrangler@4 pages deploy docs/dist --project-name tau-docs --branch master
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}

@@ -1,0 +1,384 @@
+/*
+ * Tau docs theme: a technical sheet, not a product page.
+ * Ioskeley Mono everywhere. Black, white and one orange. Square corners.
+ * Space separates sections. No rules, gradients or shadows.
+ */
+
+@font-face {
+  font-family: 'Ioskeley Mono';
+  src: url('../assets/fonts/IoskeleyMono-Regular.woff2') format('woff2');
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'Ioskeley Mono';
+  src: url('../assets/fonts/IoskeleyMono-Italic.woff2') format('woff2');
+  font-weight: 400;
+  font-style: italic;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'Ioskeley Mono';
+  src: url('../assets/fonts/IoskeleyMono-Medium.woff2') format('woff2');
+  font-weight: 500;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'Ioskeley Mono';
+  src: url('../assets/fonts/IoskeleyMono-SemiBold.woff2') format('woff2');
+  font-weight: 600;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'Ioskeley Mono';
+  src: url('../assets/fonts/IoskeleyMono-Bold.woff2') format('woff2');
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+
+:root {
+  --sl-font: 'Ioskeley Mono', ui-monospace, 'SF Mono', monospace;
+  --sl-font-mono: 'Ioskeley Mono', ui-monospace, 'SF Mono', monospace;
+
+  --sl-color-accent-low: #331a00;
+  --sl-color-accent: #ff7a1a;
+  --sl-color-accent-high: #ffb37a;
+  --sl-color-text-accent: #ff7a1a;
+
+  --sl-color-bg: #000000;
+  --sl-color-bg-nav: #000000;
+  --sl-color-bg-sidebar: #000000;
+  --sl-color-bg-inline-code: #161616;
+  --sl-color-text: #f2f2f2;
+  --sl-color-text-invert: #000000;
+  --sl-color-hairline: #333333;
+  --sl-color-hairline-light: #1e1e1e;
+  --sl-color-hairline-shade: #000000;
+
+  /* Kill Starlight's blue-grey scale; black tints only. */
+  --sl-color-white: #ffffff;
+  --sl-color-black: #000000;
+  --sl-color-gray-1: #f5f5f5;
+  --sl-color-gray-2: #d9d9d9;
+  --sl-color-gray-3: #a3a3a3;
+  --sl-color-gray-4: #737373;
+  --sl-color-gray-5: #363636;
+  --sl-color-gray-6: #1c1c1c;
+  --sl-color-gray-7: #111111;
+}
+
+[data-theme='light'] {
+  --sl-color-accent-low: #ffe8d6;
+  --sl-color-accent: #e85d00;
+  --sl-color-accent-high: #9a3d00;
+  --sl-color-text-accent: #d95400;
+
+  --sl-color-bg: #ffffff;
+  --sl-color-bg-nav: #ffffff;
+  --sl-color-bg-sidebar: #ffffff;
+  --sl-color-bg-inline-code: #f0f0f0;
+  --sl-color-text: #0a0a0a;
+  --sl-color-text-invert: #ffffff;
+  --sl-color-hairline: #111111;
+  --sl-color-hairline-light: #c9c9c9;
+  --sl-color-hairline-shade: #ffffff;
+
+  --sl-color-white: #0a0a0a;
+  --sl-color-black: #ffffff;
+  --sl-color-gray-1: #111111;
+  --sl-color-gray-2: #262626;
+  --sl-color-gray-3: #525252;
+  --sl-color-gray-4: #737373;
+  --sl-color-gray-5: #d4d4d4;
+  --sl-color-gray-6: #e8e8e8;
+  --sl-color-gray-7: #f5f5f5;
+}
+
+* {
+  border-radius: 0 !important;
+}
+
+/* The 404 page has no edit footer. Starlight has no per-page flag for it. */
+html:has(a[href$='src/content/docs/404.md']) .meta {
+  display: none;
+}
+
+::selection {
+  background: #ff7a1a;
+  color: #000000;
+}
+
+:focus-visible {
+  outline: 2px solid var(--sl-color-accent);
+  outline-offset: 2px;
+}
+
+/* Headings: measured, upper case, ruled. */
+main h1,
+.sl-markdown-content h2 {
+  text-transform: uppercase;
+  letter-spacing: 0.01em;
+}
+
+/* Sections separate by space, not by rules. */
+.sl-markdown-content .sl-heading-wrapper.level-h2 {
+  margin-top: 2.75rem;
+}
+
+.sl-markdown-content h3 {
+  font-weight: 700;
+}
+
+/* The first paragraph of a docs page is the lead. */
+.sl-markdown-content > p:first-of-type {
+  font-size: 1.05rem;
+  line-height: 1.65;
+}
+
+/*
+ * Links: orange, underlined, inverted on hover.
+ * Component anchors (cards, tabs, buttons, heading anchors) opt out.
+ */
+.sl-markdown-content a:not(.sl-card):not(.tau-button):not([role='tab']):not(.sl-anchor-link) {
+  color: var(--sl-color-text-accent);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.sl-markdown-content a:not(.sl-card):not(.tau-button):not([role='tab']):not(.sl-anchor-link):hover {
+  background: var(--sl-color-accent);
+  color: #000000;
+  text-decoration: none;
+}
+
+/* Inline code: boxed, orange on black in dark mode. */
+.sl-markdown-content :not(pre) > code {
+  background: var(--sl-color-bg-inline-code);
+  border: 1px solid var(--sl-color-hairline-light);
+  padding: 0 0.3em;
+  color: var(--sl-color-text-accent);
+}
+
+/* Tables: full grid, black header row. */
+.sl-markdown-content table {
+  border-collapse: collapse;
+  width: 100%;
+}
+
+.sl-markdown-content th,
+.sl-markdown-content td {
+  border: 1px solid var(--sl-color-hairline-light);
+  padding: 0.5rem 0.75rem;
+  text-align: left;
+  vertical-align: top;
+}
+
+.sl-markdown-content th {
+  background: #000000;
+  color: #ff7a1a;
+  border-color: #000000;
+  font-size: 0.8rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+/* Code blocks: black frames in both themes, no terminal header bar. */
+.expressive-code figure {
+  border: 1px solid var(--sl-color-hairline);
+}
+
+.sl-markdown-content .expressive-code figcaption.header {
+  display: none;
+}
+
+.expressive-code pre {
+  background: #000000 !important;
+}
+
+/* Asides: one orange rule for every kind. */
+.starlight-aside {
+  border: 1px solid var(--sl-color-hairline);
+  border-left: 4px solid var(--sl-color-accent);
+  background: transparent;
+  padding: 0.75rem 1rem;
+}
+
+.starlight-aside__title {
+  color: var(--sl-color-text-accent);
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+/* Cards: flat transparent boxes. Link cards invert to orange on hover. */
+.sl-markdown-content .sl-card {
+  border: 1px solid var(--sl-color-hairline);
+  background: transparent;
+  box-shadow: none;
+}
+
+a.sl-card:hover {
+  background: var(--sl-color-accent);
+  border-color: var(--sl-color-accent);
+}
+
+a.sl-card:hover * {
+  color: #000000 !important;
+}
+
+/* Sidebar: orange group labels and a solid orange cursor. */
+.sidebar-content .group-label {
+  color: var(--sl-color-text-accent);
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+}
+
+.sidebar-content a[aria-current='page'] {
+  background: var(--sl-color-accent);
+  color: #000000;
+  font-weight: 700;
+}
+
+/* Header rule. */
+header.header {
+  border-bottom: 1px solid var(--sl-color-hairline);
+}
+
+/* Tabs: upper case labels, orange only on the selected tab. */
+starlight-tabs [role='tab'] {
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  font-size: 0.8rem;
+  font-weight: 700;
+  color: var(--sl-color-gray-3);
+  text-decoration: none;
+}
+
+starlight-tabs [role='tab'][aria-selected='true'] {
+  color: var(--sl-color-text-accent);
+}
+
+/* Hero buttons: square blocks. */
+.sl-link-button {
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  font-weight: 700;
+}
+
+.sl-link-button.primary {
+  background: var(--sl-color-accent);
+  color: #000000;
+  border: 1px solid var(--sl-color-accent);
+}
+
+.sl-link-button.minimal {
+  border: 1px solid var(--sl-color-text);
+  color: var(--sl-color-text);
+}
+
+/* Landing page. */
+.hero h1 {
+  text-transform: uppercase;
+  line-height: 1.05;
+}
+
+.landing-section {
+  margin-top: 4rem;
+}
+
+.landing-section h2 {
+  margin-top: 0;
+  text-transform: uppercase;
+}
+
+.landing-section .sl-heading-wrapper.level-h2 {
+  margin-top: 0;
+}
+
+.landing-eyebrow {
+  margin: 0 0 0.4rem;
+  font-size: 0.8rem;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--sl-color-text-accent);
+}
+
+.landing-eyebrow::before {
+  content: '■ ';
+}
+
+/* Navbar wordmark: plain lowercase tau, no icon. */
+.site-title {
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+
+/*
+ * Landing page: the hero statement is the h1, so hide Starlight's
+ * separate title panel there. The sidebar stays constant.
+ */
+html:has(.landing-hero-statement) main .content-panel:first-of-type {
+  display: none;
+}
+.sl-markdown-content > .landing-hero-statement {
+  font-size: clamp(2rem, 5vw, 3.5rem);
+  font-weight: 700;
+  line-height: 1.1;
+  text-transform: uppercase;
+  margin-top: 0.25rem;
+}
+
+.landing-hero-tagline {
+  font-size: 1.125rem;
+  line-height: 1.7;
+  max-width: 38rem;
+}
+
+.landing-hero-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1rem;
+  margin-top: 1.5rem;
+  margin-bottom: 2rem;
+}
+
+.sl-markdown-content a.tau-button {
+  display: inline-block;
+  padding: 0.8rem 1.4rem;
+  border: 1px solid var(--sl-color-text);
+  color: var(--sl-color-text);
+  font-size: 0.85rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  text-decoration: none;
+}
+
+.sl-markdown-content a.tau-button--primary {
+  background: var(--sl-color-accent);
+  border-color: var(--sl-color-accent);
+  color: #000000;
+}
+
+.sl-markdown-content a.tau-button:hover {
+  background: var(--sl-color-accent);
+  border-color: var(--sl-color-accent);
+  color: #000000;
+}
+
+.sl-markdown-content a.tau-button--primary:hover {
+  background: var(--sl-color-text);
+  border-color: var(--sl-color-text);
+  color: var(--sl-color-bg);
+}

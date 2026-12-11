@@ -1,0 +1,160 @@
+---
+title: Rust Reference
+description: Reference for the libtau crate; engines, lenses, values, reads, writes, expressions, transactions, persistence, clock and fault injection.
+---
+
+`libtau` is the engine. Rust code calls it directly; the Python module wraps it. Every operation takes `&self` and returns a typed result.
+
+:::note[Which page]
+This is the reference for every method. The [Python Reference](/python/) covers the same engine from Python. For a guided first run use the [Tutorial](/tutorial/); for short snippets use [Examples](/examples/).
+:::
+
+## Install
+
+```sh
+cargo add libtau
+```
+
+The optional `verus` feature compiles the formal verification module `src/verus.rs` with its `vstd` dependency. It has no run time cost and is not needed to use the crate.
+
+## Quick start
+
+```rust
+use libtau::{Tau, Type};
+
+let engine = Tau::in_memory();
+let temp = engine.create_lens("temp", Type::Float)?;
+temp.append(0, 3600, 18.5)?;
+
+let value = temp.at(1800)?;                  // Some(Value::Float(18.5))
+let segments = temp.range(0, 3600).collect()?;
+
+let fahrenheit = engine.derive("fahrenheit", temp.expr() * 1.8 + 32.0, None)?;
+```
+
+## Engines
+
+| Constructor | Backing |
+|-------------|---------|
+| `Tau::new()` | Empty in-memory engine. No database is active until you create one. |
+| `Tau::with_threshold(n)` | In-memory engine with compaction threshold `n`. |
+| `Tau::in_memory()` | In-memory engine with a `default` database created and active. |
+| `Tau::with_backend(backend, n)` | Engine whose new databases use `backend` at threshold `n`. |
+| `Tau::open_wal(path)` | One `default` database in memory, durable through one WAL file. Returns `io::Result`. |
+| `Tau::open_wal_threshold(path, n)` | As `open_wal`, with compaction threshold `n`. |
+| `Tau::open_disk(dir)` | SSTable runs plus a per-database WAL under `dir`. Returns `io::Result`. |
+| `Tau::open_disk_options(dir, n, wal_fsync_each, wal_max_bytes)` | Disk engine with explicit threshold, fsync and WAL size cap. |
+
+Handles borrow the engine. `Tau::create_lens` returns a `Lens<'a>` tied to the engine lifetime, so a handle cannot outlive its engine.
+
+Databases: `create_database(name)`, `drop_database(name)`, `use_database(name)`, `active()` (an `Option<String>`), `databases()` and `lenses()` (the sorted lens names in the active database). `backup(db_name, path)` writes a database to a WAL file and `restore(db_name, path)` reads it back.
+
+## Lenses
+
+```rust
+let temp = engine.create_lens("temp", Type::Float)?;                      // base
+let grid = engine.create_lens_nd("grid", Type::Int, &["time", "device"])?;
+let f = engine.derive("f", temp.expr() * 1.8 + 32.0, None)?;              // lazy
+let m = engine.xderive("m", temp.expr() * 2.0, Some((0, 100)))?;          // materialised
+let same = engine.lens("temp");                                            // borrow by name
+```
+
+`derive` and `xderive` take an `Option<(start, end)>` range. For `xderive`, the range bounds the materialisation. Cycles are rejected at creation time.
+
+:::caution
+Only a base lens accepts a write. A write through a materialised lens fails with `ExecError::MaterialisedLens`. A write through a lazy derived lens fails with `ExecError::UnknownLens`.
+:::
+
+A handle exposes `name()` and `expr()`. `expr()` turns the lens into an `Expr` for composition. Retention and compaction are per lens: `set_ttl(secs)`, `unset_ttl()`, `set_compact(threshold)`, `unset_compact()` and `drop()`.
+
+## Values and types
+
+A base lens declares one [`Type`](/concepts/overview/): `Type::Int`, `Type::Float`, `Type::Str` or `Type::Bool`. Stored values are [`Value`](https://docs.rs/libtau/latest/libtau/value/enum.Value.html) values:
+
+- `Value::Int(i64)`
+- `Value::Float(f64)`
+- `Value::Str(Arc<str>)`
+- `Value::Bool(bool)`
+- `Value::Null`, accepted by every declared type
+
+`append` takes `impl Into<Value>`, so `18.5`, `42`, `true` and `"text"` convert directly. Appended values must match the declared type; a mismatch is `ExecError::TypeMismatch` and nothing is written.
+
+Timestamps are `i64` (`Timestamp`). The engine compares numbers and attaches no unit or epoch.
+
+## Reads
+
+```rust
+let now = temp.at(1800)?;                       // Option<Value>
+let past = temp.at_as_of(1800, 1_700_000_000_000)?;
+let pinned = temp.at_layer(1800, 1)?;           // one layer, by id
+let seg = temp.range(0, 3600).collect()?;       // Vec<(start, end, Value)>
+let hot = temp.range(0, 3600).filter(temp.expr() > 18.0).limit(10).collect()?;
+let avg = temp.avg(0, 3600)?;                   // min, max, avg, sum, count
+let hist = temp.history(None)?;                 // Vec<LayerInfo>
+```
+
+`range` returns a builder: `.filter(expr)`, `.limit(n)`, `.offset(n)` and `.collect()`. Aggregates return `Option<Value>`: `None` for an empty window. `avg` is time-weighted.
+
+Multi-dimensional reads: `at_nd(&[t, x], as_of)` takes one coordinate per axis, with `as_of` an `Option<i64>`. `range_nd(start, end, fixed)` sweeps valid time with the other axes fixed.
+
+`LayerInfo` has `id`, `written_at`, `min_start`, `max_end` and `tau_count`.
+
+## Writes
+
+```rust
+temp.append(0, 3600, 18.5)?;
+temp.append_batch(vec![(0, 3600, Value::Float(18.5)), (3600, 7200, Value::Float(21.0))])?;
+grid.append_nd(vec![(vec![(0, 100), (0, 10)], Value::Float(1.0))])?;
+temp.copy_csv("readings.csv")?;
+```
+
+A batch is one atomic layer. Intervals must not overlap and each must have `start < end`. A violation writes nothing.
+
+## Expressions
+
+Operators on `Expr` build expressions. `Lens::expr()` names a lens inside one, and the rolling aggregates return expressions directly:
+
+```rust
+let fahrenheit = temp.expr() * 1.8 + 32.0;
+let hot = temp.expr() > 25.0;
+let window = temp.avg_over(-600, 0);
+let derived = engine.derive("f", fahrenheit, None)?;
+```
+
+`min_over`, `max_over`, `avg_over`, `sum_over` and `count_over` each take `(rel_start, rel_end)` and cover `[t + rel_start, t + rel_end)`. `AggFunc` names the same aggregates for `reduce`: `AggFunc::Min`, `Max`, `Avg`, `Sum`, `Count`.
+
+## Transactions
+
+```rust
+engine.transaction(|_| {
+    temp.append(0, 1800, 20.1)?;
+    temp.append(1800, 3600, 19.9)
+})?;
+```
+
+The closure commits on `Ok` and rolls back on `Err`. The buffer is validated as a whole before anything applies. `begin`, `commit`, `rollback` and `is_in_transaction` are also available directly. Nesting is rejected.
+
+:::note
+A WAL I/O failure part-way through the apply phase can leave a partial commit. That surfaces as `ExecError::CommitIncomplete` and its message states which operations already applied.
+:::
+
+## Persistence
+
+`open_wal` replays its file on open. `open_disk` keeps a manifest, immutable run files and a per-database WAL under one directory; a checkpoint every 8 compactions flushes the memtable to a run. `flush_wal()` syncs all WAL files. `set_wal_fsync_each(bool)` and `set_wal_max_bytes(u64)` adjust WAL behaviour across databases.
+
+## Deterministic clock and fault injection
+
+```rust
+engine.clock().set_fixed_now_ms(1_000);   // pin transaction stamps
+let now = engine.clock().now_ms();
+engine.clock().clear_fixed();              // back to the system clock
+
+engine.faults().arm_wal_write_failure(1);  // the next WAL write fails
+engine.faults().disarm();
+```
+
+Both are per engine, so tests run in parallel without interference. `now_secs()` is also on the clock.
+
+## Errors
+
+Engine operations return `Result<_, ExecError>`. The variants name the cause: `UnknownLens`, `DuplicateLens`, `UnknownDatabase`, `DuplicateDatabase`, `NoActiveDatabase`, `TypeMismatch`, `InvalidExpr`, `InvalidRange`, `CycleDetected`, `MaterialisedLens`, `TransactionAlreadyActive`, `NoActiveTransaction`, `CommitIncomplete` and `Io`. Constructors that open files return `io::Result` instead.

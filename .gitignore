@@ -1,6 +1,6 @@
 *.wal
 **/.hegel
-/docs/public/
+/docs/dist/
 examples/durable-data
 /lcov.info
 /coverage.xml

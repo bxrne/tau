@@ -94,10 +94,13 @@ uvx maturin build --release --out dist   # abi3 wheel, distribution taudb
 
 ## Docs
 
-- [Overview](https://tau.bxrne.com/docs/overview/)
-- [How it works](https://tau.bxrne.com/docs/how-it-works/)
-- [Python bindings](https://tau.bxrne.com/docs/pytau/)
-- [Verification and testing](https://tau.bxrne.com/docs/testing/)
+- [Quickstart](https://tau.bxrne.com/quickstart/)
+- [Tutorial](https://tau.bxrne.com/tutorial/)
+- [Overview](https://tau.bxrne.com/concepts/overview/)
+- [How it works](https://tau.bxrne.com/concepts/how-it-works/)
+- [Python Reference](https://tau.bxrne.com/python/)
+- [Rust Reference](https://tau.bxrne.com/rust/)
+- [Examples](https://tau.bxrne.com/examples/)
 
 ## License
 

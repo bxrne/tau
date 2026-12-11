@@ -1,23 +1,20 @@
-+++
-title = "Examples"
-date = 2026-12-06
-template = "page.html"
-+++
+---
+title: Examples
+description: Short copy-pasteable Tau snippets for sensor telemetry, observability rollups, point-in-time backtesting, multi-dimensional lenses and persistence; in Python and Rust.
+---
 
-Short, copy-pasteable examples for common workloads. Each one is shown in
-Python and in Rust, except the Python-only interoperability section at the
-end. Timestamps are opaque `i64` values. These examples use seconds.
+import { Tabs, TabItem } from '@astrojs/starlight/components';
 
-For the full API see the [Python reference](/docs/pytau/) and the
-[overview](/docs/overview/).
+Short, copy-pasteable examples for common workloads. Each example shows Python and Rust in tabs, except the Python-only interoperability section at the end. Timestamps are opaque `i64` values. These examples use seconds.
+
+For the full API see the [Python Reference](/python/), the [Rust Reference](/rust/) and the [Overview](/concepts/overview/).
 
 ## IoT: sensor telemetry with corrections
 
-A fleet reports readings. A device is recalibrated and its history is
-restated. Nothing is overwritten, and you can still ask what you believed
-before the fix.
+A fleet reports readings. A device is recalibrated and its history is restated. Nothing is overwritten and you can still ask what you believed before the fix.
 
-Python:
+<Tabs syncKey="language">
+<TabItem label="Python">
 
 ```python
 import tau
@@ -34,7 +31,8 @@ print(temp[30])                   # 22.9, the newest layer wins
 print(temp.history())             # two layers
 ```
 
-Rust:
+</TabItem>
+<TabItem label="Rust">
 
 ```rust
 use libtau::{Tau, Type, Value};
@@ -52,21 +50,34 @@ temp.append(0, 120, 22.9)?;
 let at_30 = temp.at(30)?;
 ```
 
+</TabItem>
+</Tabs>
+
 A rolling average and a TTL:
+
+<Tabs syncKey="language">
+<TabItem label="Python">
 
 ```python
 temp_5m = engine.derive("temp_5m", temp.avg_over(-300, 0))
 temp.set_ttl(86400)
 ```
 
+</TabItem>
+<TabItem label="Rust">
+
 ```rust
 let temp_5m = engine.derive("temp_5m", temp.avg_over(-300, 0), None)?;
 temp.set_ttl(86400)?;
 ```
 
+</TabItem>
+</Tabs>
+
 ## Observability: metrics and rollups
 
-Python:
+<Tabs syncKey="language">
+<TabItem label="Python">
 
 ```python
 engine = tau.Tau()
@@ -83,7 +94,8 @@ burn = engine.xderive("burn", errors + p99, (0, 180))   # materialised
 breaches = p99.range(0, 180, where=p99 > 200)
 ```
 
-Rust:
+</TabItem>
+<TabItem label="Rust">
 
 ```rust
 use libtau::{Tau, Type, Value};
@@ -98,15 +110,17 @@ let max = p99.max(0, 120)?;
 let breaches = p99.range(0, 120).filter(p99.expr() > 200).collect()?;
 ```
 
-Late and out-of-order samples are first class. Just append them. The newest
-write wins at any overlap, and `as_of` still reconstructs the earlier view.
+</TabItem>
+</Tabs>
+
+Late and out-of-order samples are first class. Just append them. The newest write wins at any overlap and `as_of` still reconstructs the earlier view.
 
 ## Backtesting: point-in-time correctness
 
-`as_of` gives exactly what was known at a past instant. A strategy cannot see a
-restated price.
+`as_of` gives exactly what was known at a past instant. A strategy cannot see a restated price.
 
-Python:
+<Tabs syncKey="language">
+<TabItem label="Python">
 
 ```python
 engine = tau.Tau()
@@ -121,7 +135,8 @@ print(px[1800])                   # 100.4, the current view
 print(px.at(1800, as_of=1_500))    # 100.0, what the strategy saw
 ```
 
-Rust:
+</TabItem>
+<TabItem label="Rust">
 
 ```rust
 use libtau::{Tau, Type};
@@ -136,11 +151,15 @@ let traded_on = px.at_as_of(1800, 1_500)?;
 engine.clock().clear_fixed();
 ```
 
+</TabItem>
+</Tabs>
+
 ## Multi-dimensional lenses
 
 Axis 0 is valid time. The other axes filter.
 
-Python:
+<Tabs syncKey="language">
+<TabItem label="Python">
 
 ```python
 engine = tau.Tau()
@@ -153,7 +172,8 @@ print(quote.at_nd([1800, 1, 15]))          # 100.0
 print(quote.range_nd(0, 3600, [2, 15]))    # the tape of instrument 2
 ```
 
-Rust:
+</TabItem>
+<TabItem label="Rust">
 
 ```rust
 use libtau::{Tau, Type, Value};
@@ -166,7 +186,13 @@ quote.append_nd(vec![
 let price = quote.at_nd(&[1800, 1, 15], None)?;
 ```
 
+</TabItem>
+</Tabs>
+
 ## Persistence across a restart
+
+<Tabs syncKey="language">
+<TabItem label="Python">
 
 ```python
 engine = tau.Tau.open_wal("tau.wal")
@@ -176,6 +202,9 @@ del x, engine
 reopened = tau.Tau.open_wal("tau.wal")
 print(reopened.lens("x").at(5))          # 42
 ```
+
+</TabItem>
+<TabItem label="Rust">
 
 ```rust
 use libtau::Tau;
@@ -187,10 +216,15 @@ let reopened = Tau::open_wal("tau.wal")?;
 let value = reopened.lens("x").at(5)?;
 ```
 
+</TabItem>
+</Tabs>
+
 ## A deterministic test with an injected fault
 
-Pin the clock and arm a WAL write failure. The failed write must leave the store
-untouched.
+Pin the clock and arm a WAL write failure. The failed write must leave the store untouched.
+
+<Tabs syncKey="language">
+<TabItem label="Python">
 
 ```python
 engine = tau.Tau.open_wal("tau.wal")
@@ -204,6 +238,9 @@ except tau.TauError as err:
 assert x.at(5) is None
 ```
 
+</TabItem>
+<TabItem label="Rust">
+
 ```rust
 use libtau::Tau;
 
@@ -215,7 +252,13 @@ let failed = x.append(0, 10, 1).is_err();
 let untouched = x.at(5)?.is_none();
 ```
 
+</TabItem>
+</Tabs>
+
 ## Backup and restore
+
+<Tabs syncKey="language">
+<TabItem label="Python">
 
 ```python
 engine.backup("default", "backup.wal")
@@ -223,6 +266,9 @@ other = tau.Tau()
 other.restore("copy", "backup.wal")
 other.use_database("copy")
 ```
+
+</TabItem>
+<TabItem label="Rust">
 
 ```rust
 let engine = Tau::in_memory();
@@ -232,16 +278,18 @@ other.restore("copy", "backup.wal")?;
 other.use_database("copy")?;
 ```
 
+</TabItem>
+</Tabs>
+
 ## NumPy, pandas and matplotlib
 
-Python only. The core module has no third-party imports; numpy and pandas
-import lazily on first use. Install what you need:
+Python only. The core module has no third-party imports; numpy and pandas import lazily on first use. Install what you need:
 
 ```sh
 uv pip install numpy pandas matplotlib
 ```
 
-A dtype is required at creation, and the forms are interchangeable:
+A dtype is required at creation and the forms are interchangeable:
 
 ```python
 import numpy as np
@@ -256,8 +304,7 @@ d = engine.create_lens("d", np.float64)      # or np.dtype("float64")
 count = engine.create_lens("count", np.int64)
 ```
 
-Bulk-load numpy arrays as one atomic layer, then correct from a DataFrame
-with custom column names:
+Bulk-load numpy arrays as one atomic layer, then correct from a DataFrame with custom column names:
 
 ```python
 temp = engine.create_lens("temp", tau.DType.FLOAT)
@@ -272,8 +319,7 @@ temp.append_frame(corrections, start="lo", end="hi", value="reading")
 print(temp.at(5400))          # 21.5
 ```
 
-Export a structured array or a DataFrame. Bounds default to the full time
-axis:
+Export a structured array or a DataFrame. Bounds default to the full time axis:
 
 ```python
 arr = temp.to_numpy()
@@ -287,8 +333,7 @@ frame = temp.to_frame(0, 10800)
 # 2   7200  10800  19.25
 ```
 
-`to_frame` and `append_frame` are inverses, so a frame rebuilds the same
-segments in another engine:
+`to_frame` and `append_frame` are inverses, so a frame rebuilds the same segments in another engine:
 
 ```python
 replica = tau.Tau()
@@ -297,8 +342,7 @@ copy.append_frame(frame)
 assert copy[:] == temp[:]
 ```
 
-For matplotlib, take step points and plot them. A gap between segments
-inserts one NaN, so the line breaks instead of interpolating:
+For matplotlib, take step points and plot them. A gap between segments inserts one NaN, so the line breaks instead of interpolating:
 
 ```python
 import matplotlib.pyplot as plt
@@ -308,8 +352,7 @@ fig, ax = plt.subplots()
 ax.step(x, y, where="post")
 ```
 
-The whole round trip, including the plot, runs as `examples/interop.py` in
-the repository.
+The whole round trip, including the plot, runs as `examples/interop.py` in the repository.
 
 ## Cheatsheet
 
