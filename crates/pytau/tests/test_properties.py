@@ -525,3 +525,76 @@ def test_numpy_bool_scalar(b):
     x.append(0, 10, np.bool_(b))
     assert x.at(5) is b
 
+
+ROW = st.tuples(
+    st.integers(min_value=-1000, max_value=1000),
+    st.integers(min_value=1, max_value=100),
+    st.integers(min_value=-100, max_value=100),
+)
+
+
+@settings(deadline=None, max_examples=30)
+@given(rows=INTERVALS)
+def test_load_triples_matches_append_batch(rows):
+    data = non_overlapping(rows)
+    loaded = tau.Tau().create_lens("x", "int")
+    assert loaded.load(iter(data)) == len(data)
+    direct = tau.Tau().create_lens("x", "int")
+    direct.append_batch(data)
+    assert loaded.range(-2000, 2000) == direct.range(-2000, 2000)
+
+
+@settings(deadline=None, max_examples=30)
+@given(rows=INTERVALS)
+def test_load_dict_columns_matches_append_array(rows):
+    data = non_overlapping(rows)
+    loaded = tau.Tau().create_lens("x", "int")
+    columns = {
+        "start": [s for s, _, _ in data],
+        "end": [e for _, e, _ in data],
+        "value": [v for _, _, v in data],
+    }
+    assert loaded.load(columns) == len(data)
+    direct = tau.Tau().create_lens("x", "int")
+    direct.append_array(columns["start"], columns["end"], columns["value"])
+    assert loaded.range(-2000, 2000) == direct.range(-2000, 2000)
+
+
+@settings(deadline=None, max_examples=30)
+@given(batches=st.lists(st.lists(ROW, max_size=8), max_size=3))
+def test_load_loader_batches_match_append_batch_layers(batches):
+    prepared = [non_overlapping(batch) for batch in batches]
+
+    class Loader:
+        def __tau_batches__(self):
+            yield from prepared
+
+    loaded = tau.Tau().create_lens("x", "int")
+    assert loaded.load(Loader()) == sum(len(batch) for batch in prepared)
+    direct = tau.Tau().create_lens("x", "int")
+    for batch in prepared:
+        direct.append_batch(batch)
+    assert loaded.range(-2000, 2000) == direct.range(-2000, 2000)
+    assert len(loaded.history()) == len(direct.history())
+
+
+@settings(deadline=None, max_examples=20)
+@given(rows=INTERVALS, probe=st.integers(min_value=-2000, max_value=2000))
+def test_two_engines_shared_wal_converge(rows, probe):
+    data = non_overlapping(rows)
+    with tempfile.TemporaryDirectory() as tmp:
+        path = str(Path(tmp) / "shared.wal")
+        a = tau.Tau.open_wal(path)
+        b = tau.Tau.open_wal(path)
+        xa = a.create_lens("x", "int")
+        xb = b.lens("x")
+        for index, (s, e, v) in enumerate(data):
+            (xa if index % 2 == 0 else xb).append(s, e, v)
+        expected = reference(data, probe)
+        assert xa.at(probe) == expected
+        assert xb.at(probe) == expected
+        ids_a = [info.id for info in xa.history()]
+        ids_b = [info.id for info in xb.history()]
+        assert len(ids_a) == len(data)
+        assert set(ids_a) == set(ids_b)
+
