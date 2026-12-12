@@ -24,6 +24,10 @@ const cratesVersion = await latestVersion(
 // https://astro.build/config
 export default defineConfig({
   site: 'https://tau.bxrne.com',
+  redirects: {
+    '/tutorial/': '/tutorials/',
+    '/examples/': '/tutorials/',
+  },
   markdown: {
     expressiveCode: {
       themes: ['min-dark', 'min-light'],
@@ -51,7 +55,7 @@ export default defineConfig({
           label: 'Start here',
           items: [
             { label: 'Quickstart', slug: 'quickstart' },
-            { label: 'Tutorial', slug: 'tutorial' },
+            { label: 'Tutorials', slug: 'tutorials' },
           ],
         },
         {
@@ -66,7 +70,6 @@ export default defineConfig({
           items: [
             { label: 'Python Reference', slug: 'python' },
             { label: 'Rust Reference', slug: 'rust' },
-            { label: 'Examples', slug: 'examples' },
           ],
         },
         {

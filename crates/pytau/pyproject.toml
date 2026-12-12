@@ -11,7 +11,17 @@ license = "Apache-2.0"
 dynamic = ["version"]
 
 [dependency-groups]
-dev = ["maturin>=1.0,<2.0", "ruff", "ty", "pytest>=9.0.3", "hypothesis", "numpy", "pandas"]
+dev = [
+    "maturin>=1.0,<2.0",
+    "ruff",
+    "ty",
+    "pytest>=9.0.3",
+    "hypothesis",
+    "numpy",
+    "pandas",
+    "matplotlib",
+    "yfinance",
+]
 
 [tool.maturin]
 module-name = "tau"

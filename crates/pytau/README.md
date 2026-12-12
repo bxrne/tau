@@ -78,13 +78,14 @@ ax.step(x, y, where="post")
 In `to_numpy`, `start` and `end` are `<i8`. The `value` dtype is inferred from
 the non-null values (`<f8`, `<i8`, `?` or object); a `None` in a float column
 becomes NaN. In `to_step`, a gap between segments inserts one NaN so the line
-breaks. `examples/interop.py` runs the full round trip, including the plot.
+breaks. The data-science notebook in `tutorials/` runs the full round trip, including the plot.
 
 The full API reference lives at
 [tau.bxrne.com/docs/pytau](https://tau.bxrne.com/docs/pytau/).
 
-Runnable feature tours live in `examples/` at the repository root:
-`memory.py`, `durable.py`, `weather.py`, `finance.py` and `interop.py`.
+Runnable feature tours live in `tutorials/` at the repository root as
+Jupyter notebooks: `01-getting-started.ipynb`, `02-data-science.ipynb` and
+`03-finance.ipynb`.
 
 ## Install
 

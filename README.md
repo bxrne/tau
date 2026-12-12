@@ -58,7 +58,7 @@ frame = temp.to_frame()                 # DataFrame: start, end, value
 x, y = temp.to_step()                   # matplotlib: ax.step(x, y, where="post")
 ```
 
-`examples/interop.py` runs the whole round trip, including an optional plot.
+The data-science notebook in `tutorials/` runs the whole round trip, including the plot.
 
 ## Rust quick start
 
@@ -95,12 +95,11 @@ uvx maturin build --release --out dist   # abi3 wheel, distribution taudb
 ## Docs
 
 - [Quickstart](https://tau.bxrne.com/quickstart/)
-- [Tutorial](https://tau.bxrne.com/tutorial/)
+- [Tutorials](https://tau.bxrne.com/tutorials/)
 - [Overview](https://tau.bxrne.com/concepts/overview/)
 - [How it works](https://tau.bxrne.com/concepts/how-it-works/)
 - [Python Reference](https://tau.bxrne.com/python/)
 - [Rust Reference](https://tau.bxrne.com/rust/)
-- [Examples](https://tau.bxrne.com/examples/)
 
 ## License
 

@@ -6,7 +6,7 @@ description: Reference for the tau Python module; install, engines, lenses, read
 `tau` embeds Tau in Python. You run Tau inside another project, with no separate server. The module is a typed wrapper over `libtau`, written with PyO3 and built with maturin.
 
 :::note[Which page]
-This is the reference for every method. The [Rust Reference](/rust/) covers the same engine from Rust. For a guided first run use the [Tutorial](/tutorial/); for short snippets use [Examples](/examples/).
+This is the reference for every method. The [Rust Reference](/rust/) covers the same engine from Rust. For a guided first run use the [Tutorials](/tutorials/).
 :::
 
 ## Install
@@ -158,7 +158,7 @@ Bounds default to the full time axis. In `to_numpy`, `start` and `end` are `<i8`
 
 `append_array` and `append_frame` need no imports: they convert arguments through `tolist()` when available, so numpy arrays, pandas Series, DataFrames and plain sequences all work.
 
-For a runnable version of every snippet here, including the plot, see `examples/interop.py` in the repository.
+For a runnable version of every snippet here, including the plot, see `tutorials/02-data-science.ipynb` in the repository.
 
 ## Expressions
 

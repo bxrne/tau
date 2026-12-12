@@ -12,11 +12,11 @@ import LayerStack from '../../components/LayerStack.astro';
 
 <h1 class="landing-hero-statement">Embeddable. Bitemporal. Immutable.</h1>
 
-<p class="landing-hero-tagline">Tau is a time-series engine you embed in Rust or Python. Values are asserted over intervals of valid time and every correction is a new layer, so a query can be answered as of any past belief. Lenses compose by expression: derive a signal lazily, or materialise it and refresh it on write.</p>
+<p class="landing-hero-tagline">Tau is a time-series engine you embed in Rust or Python. A derived series is an expression held as a value: write <code>temp * 1.8 + 32</code> once, derive it lazily at query time or materialise it and refresh it on write. Values are asserted over intervals of valid time and every correction is a new layer, so a query can be answered as of any past belief.</p>
 
 <p class="landing-hero-actions">
   <a class="tau-button tau-button--primary" href="/quickstart/">Get started &rarr;</a>
-  <a class="tau-button" href="/tutorial/">Read the tutorial</a>
+  <a class="tau-button" href="/tutorials/">Read the tutorials</a>
 </p>
 
 <LayerStack />
@@ -103,7 +103,9 @@ temp = engine.create_lens("temp", float)
 temp.append(0, 3600, 18.5)
 temp.append(0, 3600, 20.0)  # a correction
 
+fahrenheit = engine.derive("temp_f", temp * 1.8 + 32)  # lazy expression
 print(temp[1800])            # 20.0
+print(fahrenheit[1800])      # 68.0, evaluated from the corrected value
 print(temp.at(1800, as_of=1))  # None; as_of predates both writes
 ```
 
@@ -120,7 +122,8 @@ use libtau::{Tau, Type};
 let engine = Tau::in_memory();
 let temp = engine.create_lens("temp", Type::Float)?;
 temp.append(0, 3600, 18.5)?;
-let value = temp.at(1800)?;
+let fahrenheit = engine.derive("temp_f", temp.expr() * 1.8 + 32.0, None)?;
+let value = fahrenheit.at(1800)?;
 ```
 
 </TabItem>
@@ -134,11 +137,10 @@ let value = temp.at(1800)?;
 
 <CardGrid>
   <LinkCard title="Quickstart" href="/quickstart/" description="Install Tau and record a first correction. Five minutes, Python or Rust." />
-  <LinkCard title="Tutorial" href="/tutorial/" description="Record a correction and query the past, step by step in Python and Rust." />
+  <LinkCard title="Tutorials" href="/tutorials/" description="Three runnable notebooks, plus a step by step correction story in Python and Rust." />
   <LinkCard title="Concepts" href="/concepts/overview/" description="Intervals, layers and lenses. The data model, without the storage." />
   <LinkCard title="Python Reference" href="/python/" description="Every method of the tau module: reads, writes, transactions, persistence and exports." />
   <LinkCard title="Rust Reference" href="/rust/" description="Every method of libtau: the same engine, called from Rust." />
-  <LinkCard title="Examples" href="/examples/" description="Short snippets for telemetry, observability, backtesting and persistence." />
 </CardGrid>
 
 Tau is open source under the [Apache-2.0 license](https://github.com/bxrne/tau/blob/master/LICENSE).

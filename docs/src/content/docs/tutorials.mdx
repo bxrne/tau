@@ -1,9 +1,25 @@
 ---
-title: Tutorial
-description: Record a correction and query the past. A step by step story in Python and Rust; valid time, transaction time, derived lenses, transactions and persistence.
+title: Tutorials
+description: Three runnable Jupyter notebooks for getting started, data science and portfolio analytics, plus a step by step guided tutorial in Python and Rust.
 ---
 
 import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+Three runnable Jupyter notebooks live in [`tutorials/`](https://github.com/bxrne/tau/tree/master/tutorials) in the repository, with outputs committed so they render anywhere. Each one starts with the same setup cell: leave `DURABLE = False` to run in memory, or flip it to `True`, restart the kernel and rerun from the top to run that notebook against an on-disk database instead.
+
+### 01 · Getting started
+
+Typed lenses, appends, point lookups and range sweeps on a small sensor capture, a restated reading, and a restart that reopens the same directory: [01-getting-started.ipynb](https://github.com/bxrne/tau/blob/master/tutorials/01-getting-started.ipynb).
+
+### 02 · Data science on a bitemporal dataset
+
+Two days of hourly weather readings loaded as one frame, a restated reading compared believed-then against believed-now, derived and materialised features, and an exact frame round trip: [02-data-science.ipynb](https://github.com/bxrne/tau/blob/master/tutorials/02-data-science.ipynb).
+
+### 03 · Portfolio analytics
+
+A year of AAPL and MSFT daily closes from yfinance, a restated close with desk-time replay, a materialised portfolio lens, rebased performance and 20-day trend lenses: [03-finance.ipynb](https://github.com/bxrne/tau/blob/master/tutorials/03-finance.ipynb).
+
+## Guided tutorial
 
 This tutorial records a time series, applies a correction and queries both the old and the new belief. It shows that compaction preserves every result.
 
@@ -15,7 +31,7 @@ Every step shows Python and Rust. The unit is seconds.
 This follows the [Quickstart](/quickstart/). Read one language through its tabs. Every step builds on the last one, so run them in order.
 :::
 
-## Step 1: create an engine and a lens
+### Step 1: create an engine and a lens
 
 <Tabs syncKey="language">
 <TabItem label="Python">
@@ -42,7 +58,7 @@ let temp = engine.create_lens("temperature", Type::Float)?;
 
 `Tau()` creates an in-memory engine with a `default` database. The lens is a base handle: it accepts writes. The second argument is the dtype and the forms are interchangeable: `float`, `tau.DType.FLOAT`, `"float"` or `numpy.float64` declare the same lens.
 
-## Step 2: record the original readings
+### Step 2: record the original readings
 
 The sensor reported from hour 0 to hour 2.
 
@@ -73,7 +89,7 @@ let average = temp.avg(0, 7200)?;
 </TabItem>
 </Tabs>
 
-## Step 3: apply a correction
+### Step 3: apply a correction
 
 The vendor confirms that the first hour read 1.5 low.
 
@@ -98,7 +114,7 @@ temp.append(0, 3600, 20.0)?;
 
 The second append is a new layer. It covers `[0, 3600)` and it is newer, so it wins there. The interval `[3600, 7200)` is untouched because the new layer does not cover it. Tau never modified the first layer.
 
-## Step 4: query the past
+### Step 4: query the past
 
 The engine stamps each layer with `written_at` from its clock. Pin the clock to make the two writes distinct.
 
@@ -139,7 +155,7 @@ engine.clock().clear_fixed();
 
 The original reading is intact. A backtest as of `1_500` sees `18.5`, exactly what was known then.
 
-## Step 5: add a derived lens and a materialised lens
+### Step 5: add a derived lens and a materialised lens
 
 <Tabs syncKey="language">
 <TabItem label="Python">
@@ -173,7 +189,7 @@ A derived lens is lazy. Every query re-evaluates it against the latest correctio
 Only a base lens accepts a write. A write through a derived or materialised handle fails.
 :::
 
-## Step 6: batch a correction in a transaction
+### Step 6: batch a correction in a transaction
 
 <Tabs syncKey="language">
 <TabItem label="Python">
@@ -203,11 +219,11 @@ engine.transaction(|_| {
 
 Both appends apply together or not at all. No reader sees a half-applied transaction.
 
-## Step 7: compaction
+### Step 7: compaction
 
 After many corrections a lens accumulates layers. When the count passes the threshold (default 8) the engine compacts the stack inline. It runs within each transaction-time generation and never merges generations. So corrections made at different times stay as separate generations and `as_of` and `history` remain exact. Every `at`, `range`, `reduce`, `as_of` and `history` result is the same before and after compaction. This is a property test invariant, not a convention.
 
-## Step 8: persist and reopen
+### Step 8: persist and reopen
 
 <Tabs syncKey="language">
 <TabItem label="Python">
@@ -244,7 +260,7 @@ let value = reopened.lens("x").at(5)?;
 
 The WAL replays on open, so the data survives a restart.
 
-## Step 9: export to numpy and pandas
+### Step 9: export to numpy and pandas
 
 The series moves straight into the scientific Python stack. NumPy and pandas import lazily on first use.
 
@@ -257,7 +273,7 @@ x, y = temp.to_step()            # ax.step(x, y, where="post")
 temp.append_array([7200, 10800], [10800, 14400], [20.4, 20.6])
 ```
 
-`to_frame` and `append_frame` are inverses, so `other.append_frame(frame)` rebuilds the same segments in another engine. A gap between segments becomes one NaN in `to_step`, which breaks the plotted line. The full round trip, including the matplotlib plot, is in `examples/interop.py`.
+`to_frame` and `append_frame` are inverses, so `other.append_frame(frame)` rebuilds the same segments in another engine. A gap between segments becomes one NaN in `to_step`, which breaks the plotted line. The full round trip, including the matplotlib plot, is in `tutorials/02-data-science.ipynb`.
 
 ## What to read next
 

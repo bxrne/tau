@@ -1,7 +1,7 @@
 *.wal
 **/.hegel
 /docs/dist/
-examples/durable-data
+tutorials/tau-demo-data
 /lcov.info
 /coverage.xml
 .env

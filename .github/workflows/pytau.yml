@@ -5,14 +5,14 @@ on:
     paths:
       - "crates/pytau/**"
       - "crates/libtau/**"
-      - "examples/**"
+      - "tutorials/**"
       - ".github/workflows/pytau.yml"
   push:
     branches: [master]
     paths:
       - "crates/pytau/**"
       - "crates/libtau/**"
-      - "examples/**"
+      - "tutorials/**"
       - ".github/workflows/pytau.yml"
 
 permissions:
@@ -29,7 +29,7 @@ jobs:
       - uses: astral-sh/setup-uv@v6
       - run: uv sync
       - run: uv run ruff check .
-      - run: uv run ruff check ../../examples
+      - run: uv run ruff check ../../tutorials
       - run: uv run ty check
 
   test:
@@ -48,8 +48,8 @@ jobs:
       - run: uv run maturin develop
       # --no-sync keeps the extension that maturin just built.
       - run: uv run --no-sync pytest
-      # The examples live in the repository root; run them all.
-      - run: uv run --no-sync python ../../examples/memory.py
-      - run: uv run --no-sync python ../../examples/durable.py
-      - run: uv run --no-sync python ../../examples/weather.py
-      - run: uv run --no-sync python ../../examples/finance.py
+      # The tutorials live in the repository root; execute every notebook.
+      # nbconvert and ipykernel are ephemeral (--with), not dev dependencies.
+      - run: uv run --no-sync --with nbconvert --with ipykernel jupyter nbconvert --to notebook --execute --inplace ../../tutorials/01-getting-started.ipynb
+      - run: uv run --no-sync --with nbconvert --with ipykernel jupyter nbconvert --to notebook --execute --inplace ../../tutorials/02-data-science.ipynb
+      - run: uv run --no-sync --with nbconvert --with ipykernel jupyter nbconvert --to notebook --execute --inplace ../../tutorials/03-finance.ipynb
