@@ -1,0 +1,138 @@
+---
+title: Signing
+description: Signed WAL entries carry hybrid Ed25519 and ML-DSA-65 signatures in a SHA-256 chain. A verifying replica checks every line on open, with keys taken from the WAL genesis line.
+---
+
+Unsigned, anyone who can open the core WAL can also write to it.
+File permissions are the trust boundary. Signed mode moves that
+boundary into the file itself: integrity and origin become
+checkable anywhere, with no trust in the transport. The shared
+file mechanics stay as they are. See [Distribution](/concepts/distribution/)
+for how engines share one WAL.
+
+## What each entry carries
+
+Every line in a signed WAL carries two signatures over its
+payload plus the previous chain value:
+
+- Ed25519. Small and fast today.
+- ML-DSA-65 (FIPS 204, NIST category 3). Post-quantum, so
+  recorded entries stay unforgeable if large quantum computers
+  arrive later.
+
+Both signatures must verify. A SHA-256 hash chain covers schema
+lines and data lines in write order, so an edit, a deletion or a
+reordering breaks verification at the first touched line.
+
+The file starts with a genesis line. It embeds the signer's
+public keys (about 2 KB, most of it the ML-DSA key) and carries
+its own signatures. The genesis public key fingerprint is the
+signer identity. Readers trust the keys in the genesis line by
+default. Compare the fingerprint out of band when the origin of
+a WAL matters: it is the one comparison a forged genesis line
+cannot fake.
+
+## Two ways to open
+
+A writer opens signed. It signs every append and schema line,
+and it verifies the existing file on open. An unsigned file, or
+a file signed by a different key, stops the open with an error.
+
+A replica opens verifying. It is read-only. It takes the public
+keys from the genesis line, needs no key file and no allowlist,
+and verifies every line before serving reads. Writes fail.
+
+Generate the key once, then open:
+
+```python
+import tau
+
+print(tau.Tau.generate_signing_key("core.wal.signingkey"))  # fingerprint
+signed = tau.Tau.open_wal_signed("core.wal")  # key at core.wal.signingkey
+replica = tau.Tau.open_wal_verifying("replica.wal")  # copied file, no key needed
+```
+
+```rust
+use libtau::{HybridSigningKey, Tau};
+
+let key = HybridSigningKey::generate_key_file("core.wal.signingkey")?;
+println!("{}", key.fingerprint());
+let signed = Tau::open_wal_signed("core.wal", key)?;
+let replica = Tau::open_wal_verifying("replica.wal")?;
+```
+
+The Python calls exist when the wheel is built with the
+`signing` feature. The Rust calls exist when `libtau` is built
+with the `signing` feature. Default builds stay unsigned and
+dependency-free.
+
+## Keys
+
+One hybrid key pair signs a WAL. The key is a 64-byte seed: a
+32-byte Ed25519 seed and a 32-byte ML-DSA seed. Key files store
+it as 128 lowercase hex characters and are created with mode
+0600 on Unix. Generation fails when the key file already exists,
+so a live key is never silently overwritten.
+
+Guard the key file like a password. The seed is complete
+signing capability for both algorithms. Processes that share a
+WAL share the one key file. There is one writer key per WAL in
+this version. Delegation to several writer keys is future work,
+as are per-lens roles.
+
+A lost key does not lose the data. Verifying replicas keep
+working because the public keys live in the genesis line. What
+ends is writing: a new key does not match the genesis keys, so
+no process can sign appends to that file again. Start a new
+signed WAL with a new key and move readers to it.
+
+A compromised key is worse. Its holder can sign entries that
+verify as genuine. Stop the writers, start a fresh signed WAL
+under a new key, and distribute the new genesis fingerprint out
+of band. Readers pin trust by comparing that fingerprint. There
+is no revocation list inside the file; the fingerprint
+comparison is the control.
+
+## Rotation and archives
+
+Checkpoint rotation rewrites kept entries under the same key.
+The new file starts with an anchor line that names the previous
+file's final chain value, so verification runs continuously
+across the rotation. Archived segments keep their original
+signatures. A reader that tails across a rotation checks the
+anchor before it trusts the new file.
+
+## What signing does not prove
+
+Signatures prove integrity and origin. Four limits follow:
+
+- No confidentiality. Entries are readable by anyone with the
+  file. Encrypt at rest yourself when the contents are secret.
+- No freshness. The chain proves authenticity, not recency.
+  Replacing a WAL with an older genuine copy rolls a replica
+  back to that older state.
+- No fork resolution. Two diverged signed copies cannot merge.
+  The chain detects the fork when the copies meet. It cannot
+  reconcile them.
+- No writer serialisation. The sidecar flock still decides
+  which local process writes next. Signing decides whether a
+  completed file is the file its signer wrote.
+
+Verification is hard failure throughout. A bad signature, a
+broken chain or a wrong signer stops the open. Replay never
+skips a signed line silently.
+
+## Cost, and when to use it
+
+Each entry grows by about 3.4 KB of signature material.
+Replay verifies two signatures per line. Opening a large signed
+WAL costs more than opening the same unsigned WAL, and appending
+to a signed WAL costs two signatures per line.
+
+Use signed mode when the file travels: copies between machines,
+object storage, sync folders, backups on the move, or any setup
+where provenance matters more than throughput. Keep unsigned
+mode for purely local high-volume writes behind private file
+permissions. The data model, the queries and the `as_of`
+semantics are identical either way. Only the trust boundary
+moves.

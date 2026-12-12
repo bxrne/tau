@@ -119,7 +119,7 @@ over a network.
 
 For several machines, copy the core WAL with your storage layer. Open
 a replica on a copy only after a sync completes. A signed copy (see
-[Trust](#trust)) verifies on open; a tampered or torn copy fails
+[Signing](/concepts/signing/)) verifies on open; a tampered or torn copy fails
 loudly instead of serving bad data. Keep writers coordinated outside
 Tau while copies catch up. Snapshot backups with
 `engine.backup(db, path)` produce a self-contained WAL you can move
@@ -191,3 +191,6 @@ Rules of signed mode:
   signature verifications per line on replay. Prefer signed mode
   when the transport is untrusted or provenance matters; keep
   unsigned mode for purely local high-volume writes.
+
+Key generation, rotation and the limits above are collected on
+[Signing](/concepts/signing/).

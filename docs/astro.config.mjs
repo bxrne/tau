@@ -65,6 +65,7 @@ export default defineConfig({
             { label: 'Overview', slug: 'concepts/overview' },
             { label: 'How it works', slug: 'concepts/how-it-works' },
             { label: 'Distribution', slug: 'concepts/distribution' },
+            { label: 'Signing', slug: 'concepts/signing' },
           ],
         },
         {
