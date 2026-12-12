@@ -45,10 +45,13 @@ impl QueryService {
     }
 
     fn active_db_arc(&self) -> Result<Arc<RwLock<DbState>>, ExecError> {
-        self.registry
+        let arc = self
+            .registry
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .active_db_arc()
+            .active_db_arc()?;
+        crate::services::db::refresh_db_arc(&arc)?;
+        Ok(arc)
     }
 
     pub(crate) fn at(&self, name: &str, t: Timestamp) -> Result<Option<Value>, ExecError> {

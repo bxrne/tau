@@ -1,5 +1,5 @@
 use crate::model::{Layer, LayerId, Timestamp};
-use crate::services::store::{Store, Wal, WalEntry, wal::Codec};
+use crate::services::store::{Store, Wal, WalEntry, wal::Codec, wal::WalRefresh};
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -46,6 +46,22 @@ where
     /// checkpoint runs; once it reaches [`CHECKPOINT_COMPACTION_INTERVAL`]
     /// a compaction-triggered checkpoint fires.
     compactions_since_checkpoint: AtomicUsize,
+    /// Schema op texts tailed from the WAL by append or checkpoint paths.
+    /// Drained by `refresh_external`. The schema maps live in `DbState`.
+    pending_schemas: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+fn max_layer_id_of<V>(store: &dyn Store<V>) -> LayerId
+where
+    V: Clone + Send + Sync + 'static,
+{
+    store
+        .lens_names()
+        .iter()
+        .filter_map(|name| store.layers(name))
+        .filter_map(|layers| layers.iter().map(|l| l.id).max())
+        .max()
+        .unwrap_or(0)
 }
 
 impl<V> Clone for Database<V>
@@ -60,6 +76,7 @@ where
             compactions_since_checkpoint: AtomicUsize::new(
                 self.compactions_since_checkpoint.load(Ordering::Relaxed),
             ),
+            pending_schemas: self.pending_schemas.clone(),
         }
     }
 }
@@ -75,6 +92,7 @@ where
             wal: None,
             write_lock: Arc::new(Mutex::new(())),
             compactions_since_checkpoint: AtomicUsize::new(0),
+            pending_schemas: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -86,6 +104,7 @@ where
             wal: Some(Arc::new(Mutex::new(wal))),
             write_lock: Arc::new(Mutex::new(())),
             compactions_since_checkpoint: AtomicUsize::new(0),
+            pending_schemas: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -148,9 +167,97 @@ where
     where
         V: Codec,
     {
-        let wal = Wal::open(path)?;
-        wal.replay(&mut store)?;
+        let mut wal = Wal::open(path)?;
+        {
+            let _guard = wal.lock_exclusive()?;
+            let (offset, _) = wal.replay_range(&mut store, 0)?;
+            wal.set_accounted(offset)?;
+        }
         Ok(Self::with_wal(store, wal))
+    }
+
+    /// Cheap fingerprint check. True when the WAL may have changed on disk.
+    pub(crate) fn wal_changed(&self) -> bool {
+        self.wal.as_ref().is_some_and(|wal| {
+            let guard = wal
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.changed()
+        })
+    }
+
+    pub(crate) fn has_pending_schemas(&self) -> bool {
+        !self
+            .pending_schemas
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+    }
+
+    /// Refresh the store from the WAL file. Caller holds `write_lock`, the
+    /// WAL mutex, the flock and a store write guard via the parameters.
+    /// Schema texts found are parked in `pending_schemas` for `DbState`.
+    fn refresh_store_locked(
+        &self,
+        wal: &mut Wal,
+        store: &mut dyn Store<V>,
+    ) -> io::Result<WalRefresh>
+    where
+        V: Codec,
+    {
+        let outcome = wal.refresh_store(store)?;
+        let mut pending = self
+            .pending_schemas
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match outcome {
+            WalRefresh::Unchanged => {
+                if pending.is_empty() {
+                    Ok(WalRefresh::Unchanged)
+                } else {
+                    Ok(WalRefresh::Appended(std::mem::take(&mut *pending)))
+                }
+            }
+            WalRefresh::Appended(schemas) => {
+                pending.extend(schemas);
+                Ok(WalRefresh::Appended(std::mem::take(&mut *pending)))
+            }
+            WalRefresh::Rebuilt(schemas) => {
+                // A rebuilt file carries the full schema history. Older
+                // parked texts are superseded by it.
+                *pending = schemas;
+                Ok(WalRefresh::Rebuilt(std::mem::take(&mut *pending)))
+            }
+        }
+    }
+
+    /// Replay any WAL tail written by another engine sharing this file.
+    /// Append-only growth replays the tail. Rotation rebuilds the store.
+    ///
+    /// # Errors
+    ///
+    /// Returns the I/O error of reading or applying the WAL tail, and a
+    /// poisoned lock error.
+    pub(crate) fn refresh_external(&self) -> io::Result<WalRefresh>
+    where
+        V: Codec,
+    {
+        let Some(wal) = &self.wal else {
+            return Ok(WalRefresh::Unchanged);
+        };
+        let _write_guard = self
+            .write_lock
+            .lock()
+            .map_err(|_| io::Error::other("write lock poisoned"))?;
+        let mut wal_guard = wal
+            .lock()
+            .map_err(|_| io::Error::other("WAL mutex poisoned"))?;
+        let _flock = wal_guard.lock_exclusive()?;
+        let mut store = self
+            .store
+            .write()
+            .map_err(|_| io::Error::other("store lock poisoned"))?;
+        self.refresh_store_locked(&mut wal_guard, &mut **store)
     }
 
     /// Append a `Layer` to a named base lens.
@@ -163,7 +270,7 @@ where
     ///
     /// Returns the I/O error of the WAL write or the store write, and a
     /// poisoned lock error.
-    pub fn append(&self, name: &str, layer: Layer<V>) -> io::Result<()>
+    pub fn append(&self, name: &str, mut layer: Layer<V>) -> io::Result<()>
     where
         V: Codec,
     {
@@ -173,11 +280,26 @@ where
             .map_err(|_| io::Error::other("write lock poisoned"))?;
 
         // WAL first - do not update in-memory state if this fails.
+        // Refresh under the flock first. Another engine may have appended
+        // since our last operation. Remap the layer id past any external
+        // layers so ids stay unique in the shared file.
         let wal_needs_rotation = if let Some(wal) = &self.wal {
             let mut guard = wal
                 .lock()
                 .map_err(|_| io::Error::other("WAL mutex poisoned"))?;
-            guard.append_layer(name, &layer)?;
+            let _flock = guard.lock_exclusive()?;
+            {
+                let mut store = self
+                    .store
+                    .write()
+                    .map_err(|_| io::Error::other("store lock poisoned"))?;
+                self.refresh_store_locked(&mut guard, &mut **store)?;
+                let max_id = max_layer_id_of(&**store);
+                if layer.id <= max_id {
+                    layer.id = max_id.saturating_add(1);
+                }
+            }
+            guard.append_layer_unlocked(name, &layer)?;
             guard.needs_rotation()
         } else {
             false
@@ -339,6 +461,17 @@ where
             return Ok(());
         };
 
+        let mut wal_guard = wal
+            .lock()
+            .map_err(|_| io::Error::other("WAL mutex poisoned"))?;
+        let _flock = wal_guard.lock_exclusive()?;
+        {
+            let mut store = self
+                .store
+                .write()
+                .map_err(|_| io::Error::other("store lock poisoned"))?;
+            self.refresh_store_locked(&mut wal_guard, &mut **store)?;
+        }
         let (entries, flushed): (Vec<WalEntry<V>>, bool) = {
             let store = self
                 .store
@@ -363,14 +496,11 @@ where
             (entries, flushed)
         }; // store read-lock released
 
-        let mut wal_guard = wal
-            .lock()
-            .map_err(|_| io::Error::other("WAL mutex poisoned"))?;
         let schema_lines = wal_guard.raw_schema_lines()?;
         if flushed {
-            wal_guard.rotate::<V>(&schema_lines, &[])?;
+            wal_guard.rotate_unlocked::<V>(&schema_lines, &[])?;
         } else {
-            wal_guard.rotate(&schema_lines, &entries)?;
+            wal_guard.rotate_unlocked(&schema_lines, &entries)?;
         }
         Ok(())
     }
@@ -541,6 +671,31 @@ mod tests {
             }
             taus
         })
+    }
+
+    #[test]
+    fn shared_wal_checkpoint_by_one_writer_preserves_other_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shared.wal");
+        let a = Database::open(InMemory::<i64>::new(), &path).unwrap();
+        let b = Database::open(InMemory::<i64>::new(), &path).unwrap();
+        a.append("x", layer(1, &[(0, 10, 1)])).unwrap();
+        // B tails A's layer on append and remaps its colliding id 1 to 2.
+        b.append("x", layer(1, &[(0, 10, 2)])).unwrap();
+        assert_eq!(b.at_name("x", 5), Some(2));
+        a.refresh_external().unwrap();
+        assert_eq!(a.at_name("x", 5), Some(2));
+        // A rotates the WAL. B's writer still points at the old inode.
+        // B's next append must detect the mismatch and rebuild first.
+        a.checkpoint().unwrap();
+        b.append("x", layer(1, &[(20, 30, 3)])).unwrap();
+        assert_eq!(b.at_name("x", 25), Some(3));
+        assert_eq!(b.at_name("x", 5), Some(2));
+        drop(a);
+        drop(b);
+        let c = Database::open(InMemory::<i64>::new(), &path).unwrap();
+        assert_eq!(c.at_name("x", 5), Some(2));
+        assert_eq!(c.at_name("x", 25), Some(3));
     }
 
     #[hegel::test]

@@ -34,7 +34,7 @@ use crate::schema::{SchemaOp, ensure_expr_depth, parse_csv_value};
 use crate::services::query::eval::{materialise_expr, would_cycle};
 use crate::services::store::{
     FaultInjector, InMemory, Sstable, Store,
-    wal::{Wal, WalEntry},
+    wal::{Wal, WalEntry, WalRefresh},
 };
 use crate::value::Value;
 
@@ -209,7 +209,11 @@ impl DbState {
 
         let wal_path = base.with_extension("wal");
         let mut wal = Wal::open(&wal_path)?;
-        wal.replay(&mut store)?;
+        {
+            let _guard = wal.lock_exclusive()?;
+            let (offset, _) = wal.replay_range(&mut store, 0)?;
+            wal.set_accounted(offset)?;
+        }
 
         if wal.replay_schemas()?.is_empty() {
             for op in store.schema_stmts() {
@@ -639,6 +643,46 @@ fn validate_append_nd(
     Ok(())
 }
 
+fn sync_next_layer_id(state: &mut DbState) {
+    state.next_layer_id = state.db.max_layer_id().saturating_add(1);
+}
+
+/// Replay WAL changes written by another engine sharing this file.
+/// Fast path: no fingerprint change and no parked schema texts.
+pub(crate) fn refresh_db_arc(db_arc: &Arc<RwLock<DbState>>) -> Result<(), ExecError> {
+    {
+        let state = db_arc
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !state.db.wal_changed() && !state.db.has_pending_schemas() {
+            return Ok(());
+        }
+    }
+    let outcome = {
+        let state = db_arc
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.db.refresh_external()?
+    };
+    let schemas = match outcome {
+        WalRefresh::Unchanged => Vec::new(),
+        WalRefresh::Appended(s) | WalRefresh::Rebuilt(s) => s,
+    };
+    if schemas.is_empty() {
+        let mut state = db_arc
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        sync_next_layer_id(&mut state);
+        return Ok(());
+    }
+    DbService::replay_schema_ops(db_arc, &schemas);
+    let mut state = db_arc
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    sync_next_layer_id(&mut state);
+    Ok(())
+}
+
 /// The mutation service.
 pub(crate) struct DbService {
     registry: Arc<RwLock<Registry>>,
@@ -772,6 +816,9 @@ impl DbService {
         op: LensOp,
         in_replay: bool,
     ) -> Result<(), ExecError> {
+        if !in_replay {
+            refresh_db_arc(db_arc)?;
+        }
         match op {
             LensOp::CreateLens { name, ty, axes } => {
                 Self::create_lens(db_arc, &name, ty, &axes, in_replay)
@@ -1041,6 +1088,7 @@ impl DbService {
         }
         state.next_layer_id = state.next_layer_id.saturating_add(1);
         state.db.append(name, layer)?;
+        sync_next_layer_id(&mut state);
         if !state.xderived.is_empty() {
             let mut visited = HashSet::default();
             rematerialise_dependents(&mut state, name, &mut visited)?;
@@ -1088,6 +1136,7 @@ impl DbService {
         let layer = Layer::try_new_nd_at(id, tau_vec, state.clock.now_ms())
             .ok_or(ExecError::InvalidRange)?;
         state.db.append(name, layer)?;
+        sync_next_layer_id(&mut state);
         Ok(())
     }
 
@@ -1304,6 +1353,7 @@ impl DbService {
                 .cloned()
                 .ok_or_else(|| ExecError::UnknownDatabase(name.into()))?
         };
+        refresh_db_arc(&db_arc)?;
         let state = db_arc
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1557,6 +1607,7 @@ fn append_materialised_layer(
     state.next_layer_id = state.next_layer_id.saturating_add(1);
     let layer = Layer::new_sorted_unchecked(id, tau_vec, state.clock.now_ms());
     state.db.append(name, layer)?;
+    sync_next_layer_id(state);
     Ok(())
 }
 

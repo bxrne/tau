@@ -33,6 +33,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -261,6 +262,43 @@ fn validate_schema_checksum(inner: &str, out: &mut Vec<String>) {
     }
 }
 
+/// Outcome of refreshing a store from the WAL file on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WalRefresh {
+    Unchanged,
+    Appended(Vec<String>),
+    Rebuilt(Vec<String>),
+}
+
+/// RAII exclusive flock on the WAL sidecar lock file.
+pub(crate) struct FlockGuard {
+    file: Arc<File>,
+}
+
+impl FlockGuard {
+    fn new(file: Arc<File>) -> io::Result<Self> {
+        file.lock()?;
+        Ok(Self { file })
+    }
+}
+
+impl Drop for FlockGuard {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+#[cfg(unix)]
+fn file_identity_of(m: &std::fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (m.dev(), m.ino())
+}
+
+#[cfg(not(unix))]
+const fn file_identity_of(_m: &std::fs::Metadata) -> (u64, u64) {
+    (0, 0)
+}
+
 /// Append-only write-ahead log backed by a single flat file.
 pub struct Wal {
     writer: BufWriter<File>,
@@ -273,6 +311,10 @@ pub struct Wal {
     scratch: String,
     max_bytes: Option<u64>,
     injector: Option<std::sync::Arc<super::FaultInjector>>,
+    lock_file: Arc<File>,
+    accounted_len: u64,
+    file_dev: u64,
+    file_ino: u64,
 }
 
 /// Find the newest archive (`<path>.<suffix>`) for a live WAL path.
@@ -327,6 +369,46 @@ impl Wal {
             .map_or(Ok(()), |inj| inj.check_wal_write())
     }
 
+    fn lock_path(path: &Path) -> PathBuf {
+        PathBuf::from(format!("{}.lock", path.display()))
+    }
+
+    fn file_identity(path: &Path) -> io::Result<(u64, u64, u64)> {
+        let m = fs::metadata(path)?;
+        let (dev, ino) = file_identity_of(&m);
+        Ok((dev, ino, m.len()))
+    }
+
+    /// Take the exclusive flock. Held by the returned guard; dropping it unlocks.
+    pub(crate) fn lock_exclusive(&self) -> io::Result<FlockGuard> {
+        FlockGuard::new(self.lock_file.clone())
+    }
+
+    /// Cheap change check against the accounted fingerprint. Buffered own
+    /// writes count as accounted, so a false positive only means the caller
+    /// should run the full refresh path (which flushes first).
+    pub(crate) fn changed(&self) -> bool {
+        Self::file_identity(&self.path).is_ok_and(|(dev, ino, len)| {
+            dev != self.file_dev || ino != self.file_ino || len != self.accounted_len
+        })
+    }
+
+    pub(crate) fn set_accounted(&mut self, offset: u64) -> io::Result<()> {
+        let (dev, ino, _) = Self::file_identity(&self.path)?;
+        self.file_dev = dev;
+        self.file_ino = ino;
+        self.accounted_len = offset;
+        Ok(())
+    }
+
+    fn update_fingerprint_from_path(&mut self) -> io::Result<()> {
+        let (dev, ino, len) = Self::file_identity(&self.path)?;
+        self.file_dev = dev;
+        self.file_ino = ino;
+        self.accounted_len = len;
+        Ok(())
+    }
+
     /// Open (or create) the WAL at `path`.
     ///
     /// # Errors
@@ -334,15 +416,26 @@ impl Wal {
     /// Returns the I/O error when the file cannot be opened or created.
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
         let path = path.as_ref().to_path_buf();
-        if !path.exists()
-            && let Some(archive) = newest_archive(&path)
-        {
-            // Self-heal: a rotation interrupted between its two renames
-            // leaves no live file. Restore the newest archive so replay sees
-            // the last fully rotated state instead of an empty log.
-            fs::copy(&archive, &path)?;
-        }
-        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let lock_file = Arc::new(
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(Self::lock_path(&path))?,
+        );
+        let (file, file_dev, file_ino, accounted_len) = {
+            let _guard = FlockGuard::new(lock_file.clone())?;
+            if !path.exists()
+                && let Some(archive) = newest_archive(&path)
+            {
+                // Self-heal: a rotation interrupted between its two renames
+                // leaves no live file. Restore the newest archive so replay sees
+                // the last fully rotated state instead of an empty log.
+                fs::copy(&archive, &path)?;
+            }
+            let file = OpenOptions::new().create(true).append(true).open(&path)?;
+            let (dev, ino, len) = Self::file_identity(&path)?;
+            (file, dev, ino, len)
+        };
         Ok(Self {
             writer: BufWriter::with_capacity(256 * 1024, file),
             path,
@@ -351,6 +444,10 @@ impl Wal {
             scratch: String::with_capacity(256),
             max_bytes: None,
             injector: None,
+            lock_file,
+            accounted_len,
+            file_dev,
+            file_ino,
         })
     }
 
@@ -418,14 +515,21 @@ impl Wal {
     /// armed fault injector, and a poison error when an earlier append
     /// already failed.
     pub fn append<V: Codec>(&mut self, entry: &WalEntry<V>) -> io::Result<()> {
+        let _guard = self.lock_exclusive()?;
+        self.append_unlocked(entry)
+    }
+
+    pub(crate) fn append_unlocked<V: Codec>(&mut self, entry: &WalEntry<V>) -> io::Result<()> {
         self.ensure_healthy()?;
         self.check_write_fault()?;
         let mut line = entry.serialise();
         line.push('\n');
-        let r = self
-            .writer
-            .write_all(line.as_bytes())
-            .and_then(|()| self.maybe_sync());
+        let n = u64::try_from(line.len()).unwrap_or(u64::MAX);
+        let write_r = self.writer.write_all(line.as_bytes());
+        if write_r.is_ok() {
+            self.accounted_len = self.accounted_len.saturating_add(n);
+        }
+        let r = write_r.and_then(|()| self.maybe_sync());
         self.poison_on_err(r)
     }
 
@@ -437,6 +541,15 @@ impl Wal {
     /// Returns the I/O error of the write or the sync, and the error of an
     /// armed fault injector.
     pub fn append_layer<V: Codec + Clone>(
+        &mut self,
+        lens: &str,
+        layer: &crate::model::Layer<V>,
+    ) -> io::Result<()> {
+        let _guard = self.lock_exclusive()?;
+        self.append_layer_unlocked(lens, layer)
+    }
+
+    pub(crate) fn append_layer_unlocked<V: Codec + Clone>(
         &mut self,
         lens: &str,
         layer: &crate::model::Layer<V>,
@@ -469,10 +582,12 @@ impl Wal {
         // Fold the checksum prefix and trailing newline into the same buffer
         // so one write_all emits the whole record.
         let _ = writeln!(&mut self.scratch, "{checksum} {payload}");
-        let r = self
-            .writer
-            .write_all(self.scratch.as_bytes())
-            .and_then(|()| self.maybe_sync());
+        let n = u64::try_from(self.scratch.len()).unwrap_or(u64::MAX);
+        let write_r = self.writer.write_all(self.scratch.as_bytes());
+        if write_r.is_ok() {
+            self.accounted_len = self.accounted_len.saturating_add(n);
+        }
+        let r = write_r.and_then(|()| self.maybe_sync());
         self.poison_on_err(r)
     }
 
@@ -486,16 +601,50 @@ impl Wal {
     where
         V: Codec + Clone + Send + Sync + 'static,
     {
-        let file = File::open(&self.path)?;
-        let reader = BufReader::new(file);
+        self.replay_range(store, 0)?;
+        Ok(())
+    }
 
-        for line in reader.lines() {
-            let line = line?;
-            let line = line.trim();
+    /// Replay complete lines at or after byte offset `from` into `store`.
+    /// Returns the offset after the last complete line plus the decoded
+    /// schema op texts found in the range, in file order. An unterminated
+    /// final line is left unconsumed: a cooperating writer holding the
+    /// exclusive flock never exposes one.
+    pub(crate) fn replay_range<V>(
+        &self,
+        store: &mut dyn Store<V>,
+        from: u64,
+    ) -> io::Result<(u64, Vec<String>)>
+    where
+        V: Codec + Clone + Send + Sync + 'static,
+    {
+        let file = File::open(&self.path)?;
+        let mut reader = BufReader::new(file);
+        let mut schemas = Vec::new();
+        let mut offset: u64 = 0;
+        let mut consumed: u64 = from;
+        let mut buf = String::new();
+        loop {
+            buf.clear();
+            let n = reader.read_line(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            let line_start = offset;
+            offset = offset.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+            if !buf.ends_with('\n') {
+                break;
+            }
+            consumed = offset;
+            if line_start < from {
+                continue;
+            }
+            let line = buf.trim();
             if line.is_empty() {
                 continue;
             }
             if let Some(rest) = line.strip_prefix("S:") {
+                validate_schema_checksum(rest, &mut schemas);
                 if let Some((_, op_text)) = rest.split_once(' ')
                     && let Some(crate::schema::SchemaOp::DropLens { name }) =
                         crate::schema::SchemaOp::decode(op_text)
@@ -504,7 +653,6 @@ impl Wal {
                 }
                 continue;
             }
-
             if let Some(entry) = WalEntry::<V>::deserialise(line) {
                 let taus: Option<Vec<Tau<V>>> = entry
                     .taus
@@ -516,7 +664,6 @@ impl Wal {
                 else {
                     continue;
                 };
-
                 store.append(&entry.lens, layer).map_err(|e| {
                     io::Error::other(format!(
                         "WAL replay: failed to apply layer {} for lens {:?}: {e}",
@@ -525,7 +672,38 @@ impl Wal {
                 })?;
             }
         }
-        Ok(())
+        Ok((consumed, schemas))
+    }
+
+    /// Bring `store` in line with the WAL file at `self.path`. Caller must
+    /// hold the exclusive flock. Append-only growth replays the tail.
+    /// Any other change clears the store and replays the whole file.
+    pub(crate) fn refresh_store<V>(&mut self, store: &mut dyn Store<V>) -> io::Result<WalRefresh>
+    where
+        V: Codec + Clone + Send + Sync + 'static,
+    {
+        self.writer.flush()?;
+        let (dev, ino, len) = Self::file_identity(&self.path)?;
+        if dev == self.file_dev && ino == self.file_ino && len == self.accounted_len {
+            return Ok(WalRefresh::Unchanged);
+        }
+        if dev == self.file_dev && ino == self.file_ino && len > self.accounted_len {
+            let (offset, schemas) = self.replay_range(store, self.accounted_len)?;
+            self.accounted_len = offset;
+            return Ok(WalRefresh::Appended(schemas));
+        }
+        for name in store.lens_names() {
+            store.drop_lens(&name);
+        }
+        let (offset, schemas) = self.replay_range(store, 0)?;
+        // The buffered writer may still point at a rotated-away inode.
+        // Reopen by path so later appends land in the live file.
+        let file = OpenOptions::new().append(true).open(&self.path)?;
+        self.writer = BufWriter::with_capacity(256 * 1024, file);
+        self.file_dev = dev;
+        self.file_ino = ino;
+        self.accounted_len = offset;
+        Ok(WalRefresh::Rebuilt(schemas))
     }
 
     /// Append a schema operation string to the log (`S:<crc32> <op>`).
@@ -535,6 +713,11 @@ impl Wal {
     /// Returns the I/O error of the write or the sync, and the error of an
     /// armed fault injector.
     pub fn append_schema(&mut self, op_text: &str) -> io::Result<()> {
+        let _guard = self.lock_exclusive()?;
+        self.append_schema_unlocked(op_text)
+    }
+
+    pub(crate) fn append_schema_unlocked(&mut self, op_text: &str) -> io::Result<()> {
         use std::fmt::Write as _;
         self.ensure_healthy()?;
         self.check_write_fault()?;
@@ -542,10 +725,12 @@ impl Wal {
         self.scratch.clear();
         // One write_all for the complete record, like the data path.
         let _ = writeln!(&mut self.scratch, "S:{ck} {op_text}");
-        let r = self
-            .writer
-            .write_all(self.scratch.as_bytes())
-            .and_then(|()| self.maybe_sync());
+        let n = u64::try_from(self.scratch.len()).unwrap_or(u64::MAX);
+        let write_r = self.writer.write_all(self.scratch.as_bytes());
+        if write_r.is_ok() {
+            self.accounted_len = self.accounted_len.saturating_add(n);
+        }
+        let r = write_r.and_then(|()| self.maybe_sync());
         self.poison_on_err(r)
     }
 
@@ -606,6 +791,15 @@ impl Wal {
         raw_schema_lines: &[String],
         entries: &[WalEntry<V>],
     ) -> io::Result<()> {
+        let _guard = self.lock_exclusive()?;
+        self.rotate_unlocked(raw_schema_lines, entries)
+    }
+
+    pub(crate) fn rotate_unlocked<V: Codec>(
+        &mut self,
+        raw_schema_lines: &[String],
+        entries: &[WalEntry<V>],
+    ) -> io::Result<()> {
         self.ensure_healthy()?;
         self.writer.flush()?;
 
@@ -632,6 +826,7 @@ impl Wal {
         self.writer = BufWriter::with_capacity(256 * 1024, file);
         // The fresh file handle is a reopen: any earlier poison is void.
         self.poisoned = false;
+        self.update_fingerprint_from_path()?;
         Ok(())
     }
 
@@ -1042,7 +1237,7 @@ mod tests {
             .filter(|e| {
                 let name = e.file_name();
                 let s = name.to_string_lossy();
-                s.starts_with("test.wal.") && s != "test.wal"
+                s.starts_with("test.wal.") && s != "test.wal" && s != "test.wal.lock"
             })
             .collect();
         assert_eq!(archives.len(), 1, "exactly one archive must be created");
@@ -1170,7 +1365,13 @@ mod tests {
             .unwrap()
             .filter_map(std::result::Result::ok)
             .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|n| n.starts_with("t.wal.") && n != "t.wal.tmp")
+            .filter(|n| {
+                n.starts_with("t.wal.")
+                    && n != "t.wal.tmp"
+                    && std::path::Path::new(n)
+                        .extension()
+                        .is_none_or(|ext| !ext.eq_ignore_ascii_case("lock"))
+            })
             .collect();
         assert_eq!(
             archives.len(),

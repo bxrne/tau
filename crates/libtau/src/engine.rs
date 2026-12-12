@@ -1053,6 +1053,35 @@ mod tests {
         }
     }
 
+    #[test]
+    fn shared_wal_engines_see_each_other_without_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shared.wal");
+        let a = Tau::open_wal(&path).unwrap();
+        let b = Tau::open_wal(&path).unwrap();
+        let x = a.create_lens("x", Type::Int).unwrap();
+        x.append(0, 10, 1).unwrap();
+        // B never created the lens locally. Refresh on append tails the
+        // CREATE line and A's layer, then B's write lands after both.
+        b.lens("x").append(0, 10, 2).unwrap();
+        assert_eq!(b.lens("x").at(5).unwrap(), Some(Value::Int(2)));
+        // A's live read tails B's layer. No reopen involved.
+        assert_eq!(a.lens("x").at(5).unwrap(), Some(Value::Int(2)));
+        let mut ids: Vec<u64> = a
+            .lens("x")
+            .history(None)
+            .unwrap()
+            .iter()
+            .map(|info| info.id)
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![1, 2]);
+        // A lens created only on B becomes usable on A after refresh.
+        let y = b.create_lens("y", Type::Int).unwrap();
+        y.append(0, 10, 7).unwrap();
+        assert_eq!(a.lens("y").at(5).unwrap(), Some(Value::Int(7)));
+    }
+
     #[hegel::test]
     fn pbt_engine_backup_and_restore_preserve_reads(tc: TestCase) {
         let engine = Tau::in_memory();
