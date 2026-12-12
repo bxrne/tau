@@ -33,6 +33,11 @@
 //! - `Lens.append_array()` and `Lens.append_frame()` bulk-load parallel
 //!   arrays or a dataframe as one atomic layer. They convert through
 //!   `tolist()`, so they need no imports at all.
+//! - `Lens.load()` is the one ingestion entry point. It accepts a CSV path,
+//!   a frame-like or mapping source, a structured array, an iterable of
+//!   `(start, end, value)` triples, or a loader object whose
+//!   `__tau_batches__()` yields one batch per layer. It returns the row
+//!   count loaded.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -285,9 +290,105 @@ fn numpy_value_dtype(segments: &[(i64, i64, Value)]) -> &'static str {
 fn array_to_list<'py>(obj: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     if obj.hasattr("tolist")? {
         obj.call_method0("tolist")
+    } else if obj.hasattr("to_list")? {
+        // polars Series use to_list() where numpy and pandas use tolist().
+        obj.call_method0("to_list")
     } else {
         Ok(obj.clone())
     }
+}
+
+/// One converted `(start, end, value)` row ready for a batch append.
+type ConvRow = (i64, i64, Value);
+
+/// Convert three parallel column objects to rows. Lengths must be equal.
+fn columns_to_rows(
+    py: Python<'_>,
+    starts_obj: &Bound<'_, PyAny>,
+    ends_obj: &Bound<'_, PyAny>,
+    values_obj: &Bound<'_, PyAny>,
+) -> PyResult<Vec<ConvRow>> {
+    let starts: Vec<i64> = array_to_list(starts_obj)?.extract()?;
+    let ends: Vec<i64> = array_to_list(ends_obj)?.extract()?;
+    let values: Vec<Py<PyAny>> = array_to_list(values_obj)?.extract()?;
+    if starts.len() != ends.len() || starts.len() != values.len() {
+        return Err(PyValueError::new_err(format!(
+            "columns need equal lengths, got start={}, end={}, values={}",
+            starts.len(),
+            ends.len(),
+            values.len()
+        )));
+    }
+    let mut rows = Vec::with_capacity(starts.len());
+    for ((s, e), value) in starts.into_iter().zip(ends).zip(values.iter()) {
+        rows.push((s, e, py_to_value(value.bind(py))?));
+    }
+    Ok(rows)
+}
+
+/// Read one named column from a frame-like or mapping source.
+fn column_of<'py>(source: &Bound<'py, PyAny>, name: &str) -> PyResult<Bound<'py, PyAny>> {
+    if source.hasattr("column_names")? && source.hasattr("column")? {
+        // Arrow-style tables expose column_names and column(name).
+        return source.call_method1("column", (name,));
+    }
+    source.get_item(name)
+}
+
+/// True when the source carries named columns: a frame-like object with
+/// `columns`, an Arrow-style table, a dict, a mapping with the start key,
+/// or a structured array whose dtype has field names.
+fn is_column_source(source: &Bound<'_, PyAny>, start: &str) -> PyResult<bool> {
+    if source.hasattr("columns")? {
+        return Ok(true);
+    }
+    if source.hasattr("column_names")? && source.hasattr("column")? {
+        return Ok(true);
+    }
+    if source.is_instance_of::<PyDict>() {
+        return Ok(true);
+    }
+    if source.hasattr("keys")? && source.contains(start).unwrap_or(false) {
+        return Ok(true);
+    }
+    if let Ok(dtype) = source.getattr("dtype")
+        && let Ok(names) = dtype.getattr("names")
+    {
+        return Ok(!names.is_none());
+    }
+    Ok(false)
+}
+
+/// Collect an iterable of `(start, end, value)` triples into rows.
+fn triples_to_rows(source: &Bound<'_, PyAny>) -> PyResult<Vec<ConvRow>> {
+    let seq = array_to_list(source)?;
+    let iter = seq.try_iter().map_err(|_| {
+        PyTypeError::new_err(
+            "load() source must be a path, loader, frame, mapping, structured \
+             array, or iterable of (start, end, value) triples",
+        )
+    })?;
+    let mut rows = Vec::new();
+    for row in iter {
+        let row = row?;
+        let (s, e, v): TauRow<'_> = row
+            .extract()
+            .map_err(|_| PyTypeError::new_err("load() rows must be (start, end, value) triples"))?;
+        rows.push((s, e, py_to_value(&v)?));
+    }
+    Ok(rows)
+}
+
+/// Count data rows in a CSV file loaded through `copy_csv`.
+fn count_csv_rows(path: &PathBuf) -> PyResult<usize> {
+    let text = std::fs::read_to_string(path).map_err(io_err)?;
+    Ok(text
+        .lines()
+        .filter(|line| {
+            let line = line.trim();
+            !line.is_empty() && !line.starts_with('#')
+        })
+        .count())
 }
 
 /// A composable temporal expression.
@@ -574,11 +675,7 @@ impl PyLens {
         for (s, e, v) in taus {
             converted.push((s, e, py_to_value(&v)?));
         }
-        let engine = Arc::clone(&self.engine);
-        let db = self.db.clone();
-        let name = self.name.clone();
-        py.detach(move || run_bound(&engine, db.as_deref(), &name, |l| l.append_batch(converted)))
-            .map_err(exec_err)
+        self.append_converted_rows(py, converted)
     }
 
     /// Append parallel arrays of starts, ends and values as one layer.
@@ -593,26 +690,8 @@ impl PyLens {
         end: &Bound<'_, PyAny>,
         values: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
-        let starts: Vec<i64> = array_to_list(start)?.extract()?;
-        let ends: Vec<i64> = array_to_list(end)?.extract()?;
-        let values: Vec<Py<PyAny>> = array_to_list(values)?.extract()?;
-        if starts.len() != ends.len() || starts.len() != values.len() {
-            return Err(PyValueError::new_err(format!(
-                "append_array() needs equal lengths, got start={}, end={}, values={}",
-                starts.len(),
-                ends.len(),
-                values.len()
-            )));
-        }
-        let mut converted = Vec::with_capacity(starts.len());
-        for ((s, e), value) in starts.into_iter().zip(ends).zip(values.iter()) {
-            converted.push((s, e, py_to_value(value.bind(py))?));
-        }
-        let engine = Arc::clone(&self.engine);
-        let db = self.db.clone();
-        let name = self.name.clone();
-        py.detach(move || run_bound(&engine, db.as_deref(), &name, |l| l.append_batch(converted)))
-            .map_err(exec_err)
+        let converted = columns_to_rows(py, start, end, values)?;
+        self.append_converted_rows(py, converted)
     }
 
     /// Append a dataframe with start, end and value columns as one layer.
@@ -633,6 +712,26 @@ impl PyLens {
         let ends = frame.get_item(end)?;
         let values = frame.get_item(value)?;
         self.append_array(py, &starts, &ends, &values)
+    }
+
+    /// Load any supported source into this lens. Returns the row count.
+    ///
+    /// Accepted sources: a CSV path (`str` or path-like, in `copy_csv`
+    /// format), a frame-like object or dict with `start`, `end` and
+    /// `value` columns (names configurable), a structured array with
+    /// those fields, an iterable of `(start, end, value)` triples, or a
+    /// loader object whose `__tau_batches__()` yields batches. Each
+    /// batch loads as one layer.
+    #[pyo3(signature = (source, *, start = "start", end = "end", value = "value"))]
+    fn load(
+        &self,
+        py: Python<'_>,
+        source: &Bound<'_, PyAny>,
+        start: &str,
+        end: &str,
+        value: &str,
+    ) -> PyResult<usize> {
+        self.load_source(py, source, start, end, value)
     }
 
     /// Append N-dimensional orthotopes as one layer.
@@ -1089,6 +1188,52 @@ impl PyLens {
             })
         })
         .map_err(exec_err)
+    }
+
+    /// Append already converted rows as one layer.
+    fn append_converted_rows(&self, py: Python<'_>, rows: Vec<ConvRow>) -> PyResult<()> {
+        let engine = Arc::clone(&self.engine);
+        let db = self.db.clone();
+        let name = self.name.clone();
+        py.detach(move || run_bound(&engine, db.as_deref(), &name, |l| l.append_batch(rows)))
+            .map_err(exec_err)
+    }
+
+    /// Recursive worker for `load`. Loader batches recurse through here.
+    fn load_source(
+        &self,
+        py: Python<'_>,
+        source: &Bound<'_, PyAny>,
+        start: &str,
+        end: &str,
+        value: &str,
+    ) -> PyResult<usize> {
+        if source.hasattr("__tau_batches__")? {
+            let batches = source.call_method0("__tau_batches__")?;
+            let mut total = 0usize;
+            for batch in batches.try_iter()? {
+                let batch = batch?;
+                total = total.saturating_add(self.load_source(py, &batch, start, end, value)?);
+            }
+            return Ok(total);
+        }
+        if (source.is_instance_of::<PyString>() || source.hasattr("__fspath__")?)
+            && let Ok(path) = source.extract::<PathBuf>()
+        {
+            self.copy_csv(py, path.clone())?;
+            return count_csv_rows(&path);
+        }
+        let rows = if is_column_source(source, start)? {
+            let starts = column_of(source, start)?;
+            let ends = column_of(source, end)?;
+            let values = column_of(source, value)?;
+            columns_to_rows(py, &starts, &ends, &values)?
+        } else {
+            triples_to_rows(source)?
+        };
+        let n = rows.len();
+        self.append_converted_rows(py, rows)?;
+        Ok(n)
     }
 
     /// Run a synchronous admin operation against the bound database.

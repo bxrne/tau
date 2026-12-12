@@ -10,6 +10,12 @@ version = "0.0.0"
 edition = "2024"
 license = "Apache-2.0"
 description = "An embeddable bitemporal time-series database."
+repository = "https://github.com/bxrne/tau"
+homepage = "https://tau.bxrne.com"
+documentation = "https://tau.bxrne.com/rust/"
+keywords = ["time-series", "bitemporal", "temporal", "database", "embedded"]
+categories = ["database-implementations", "embedded", "science"]
+rust-version = "1.89"
 
 [workspace.dependencies]
 libtau = { path = "crates/libtau" }

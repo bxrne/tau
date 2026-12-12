@@ -229,3 +229,83 @@ def test_append_frame_missing_column_is_an_error():
     lens = engine.create_lens("x", int)
     with pytest.raises(KeyError):
         lens.append_frame(pd.DataFrame({"start": [0], "end": [10]}))
+
+
+def test_load_triples_and_generator():
+    engine = tau.Tau()
+    lens = engine.create_lens("x", int)
+    assert lens.load([(0, 10, 1), (10, 20, 2)]) == 2
+    assert lens.load(iter([(20, 30, 3)])) == 1
+    assert lens.range(0, 30) == [(0, 10, 1), (10, 20, 2), (20, 30, 3)]
+
+
+def test_load_rejects_bad_rows_without_writing():
+    engine = tau.Tau()
+    lens = engine.create_lens("x", int)
+    with pytest.raises(TypeError, match="triples"):
+        lens.load([(0, 10)])
+    assert lens.range(0, 100) == []
+
+
+def test_load_dict_of_columns_and_structured_array():
+    engine = tau.Tau()
+    lens = engine.create_lens("x", float)
+    assert lens.load({"start": [0, 10], "end": [10, 20], "value": [1.5, 2.5]}) == 2
+    arr = np.array([(20, 30, 3.5)], dtype=[("start", "<i8"), ("end", "<i8"), ("value", "<f8")])
+    assert lens.load(arr) == 1
+    assert lens.at(25) == 3.5
+
+
+def test_load_frame_and_custom_columns():
+    pd = pytest.importorskip("pandas")
+    engine = tau.Tau()
+    lens = engine.create_lens("x", int)
+    frame = pd.DataFrame({"lo": [0], "hi": [10], "v": [7]})
+    assert lens.load(frame, start="lo", end="hi", value="v") == 1
+    assert lens.at(5) == 7
+    with pytest.raises(KeyError):
+        lens.load(pd.DataFrame({"start": [0], "end": [10]}))
+
+
+def test_load_csv_path(tmp_path):
+    engine = tau.Tau()
+    lens = engine.create_lens("x", float)
+    path = tmp_path / "data.csv"
+    path.write_text("0,10,1.5\n10,20,2.5\n")
+    assert lens.load(path) == 2
+    assert lens.load(str(path)) == 2
+    assert lens.at(15) == 2.5
+
+
+def test_load_loader_protocol_batches_are_layers():
+    class Loader:
+        def __tau_batches__(self):
+            yield [(0, 10, 1)]
+            yield [(10, 20, 2), (20, 30, 3)]
+
+    engine = tau.Tau()
+    lens = engine.create_lens("x", int)
+    assert lens.load(Loader()) == 3
+    assert len(lens.history()) == 2
+    assert lens.range(0, 30) == [(0, 10, 1), (10, 20, 2), (20, 30, 3)]
+
+
+def test_load_polars_style_frame_with_to_list():
+    class Series:
+        def __init__(self, values):
+            self._values = values
+
+        def to_list(self):
+            return list(self._values)
+
+    class Frame:
+        def __init__(self):
+            self.columns = ["start", "end", "value"]
+
+        def __getitem__(self, key):
+            return Series({"start": [0], "end": [10], "value": [9]}[key])
+
+    engine = tau.Tau()
+    lens = engine.create_lens("x", int)
+    assert lens.load(Frame()) == 1
+    assert lens.at(5) == 9

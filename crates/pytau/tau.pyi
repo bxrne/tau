@@ -1,5 +1,6 @@
 import types
-from collections.abc import Sequence
+from collections.abc import Iterable, Mapping, Sequence
+from os import PathLike
 from typing import Any, ClassVar, Literal, Protocol, TypeAlias, overload
 
 from typing_extensions import Self
@@ -12,6 +13,33 @@ class _Numeric(Protocol):
 class _NpDType(Protocol):
     """Matches numpy dtype objects without importing numpy."""
     kind: str
+
+class TauLoader(Protocol):
+    """Ingestion loader protocol for `Lens.load`.
+
+    Implement `__tau_batches__` to yield one batch per layer. Each batch
+    may be any source `Lens.load` accepts: triples, a frame-like object,
+    a dict of columns, a structured array, or a nested loader.
+    """
+
+    def __tau_batches__(self) -> Iterable[Any]: ...
+
+class _FrameLike(Protocol):
+    """Frame-like source for `Lens.load`: named columns by item access."""
+
+    columns: Sequence[str]
+    def __getitem__(self, key: str, /) -> Any: ...
+
+LoadSource: TypeAlias = (
+    str
+    | PathLike[str]
+    | TauLoader
+    | _FrameLike
+    | Mapping[str, Any]
+    | Iterable[tuple[int, int, Scalar]]
+    # Structured arrays and other duck-typed sources load at runtime too.
+    | Any
+)
 
 Scalar: TypeAlias = int | float | str | bool | None | _Numeric
 DTypeLike: TypeAlias = DType | type | str | _NpDType
@@ -106,6 +134,23 @@ class Lens:
 
         A pandas DataFrame works without pandas being imported: columns are
         read through `__getitem__` and `tolist()`.
+        """
+    def load(
+        self,
+        source: LoadSource,
+        *,
+        start: str = ...,
+        end: str = ...,
+        value: str = ...,
+    ) -> int:
+        """Load any supported source as new layers. Returns the row count.
+
+        Accepted sources: a CSV path in `copy_csv` format, a frame-like
+        object or dict with `start`, `end` and `value` columns (names
+        configurable via the keyword arguments), a structured array with
+        those fields, an iterable of `(start, end, value)` triples, or a
+        `TauLoader` whose `__tau_batches__()` yields batches. Each batch
+        loads as one layer.
         """
     def append_nd(self, taus: Sequence[tuple[Sequence[tuple[int, int]], Scalar]]) -> None: ...
     def copy_csv(self, path: str) -> None: ...

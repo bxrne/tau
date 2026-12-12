@@ -48,7 +48,10 @@ The core module has no third-party imports. Exports import numpy or pandas
 lazily on first call, so install what you use:
 
 ```sh
-uv pip install numpy pandas matplotlib
+uv pip install "taudb[numpy]"      # numpy exports and dtype forms
+uv pip install "taudb[pandas]"     # pandas frames
+uv pip install "taudb[data]"       # both
+uv pip install matplotlib          # only for to_step plots
 ```
 
 ```python
@@ -87,14 +90,43 @@ Runnable feature tours live in `tutorials/` at the repository root as
 Jupyter notebooks: `01-getting-started.ipynb`, `02-data-science.ipynb` and
 `03-finance.ipynb`.
 
+## Load any source
+
+`lens.load(source)` is the one ingestion entry point. It returns the row
+count loaded. Each source loads as one layer, except loader batches: each
+yielded batch is one layer.
+
+```python
+lens.load("readings.csv")                       # CSV path, copy_csv format
+lens.load(frame)                                # pandas or polars-style frame
+lens.load(frame, start="lo", end="hi", value="v")
+lens.load({"start": starts, "end": ends, "value": values})
+lens.load(structured_array)                     # numpy structured array
+lens.load((s, e, v) for s, e, v in rows)        # iterable of triples
+
+class Loader:                                   # the loader protocol
+    def __tau_batches__(self):
+        yield [(0, 10, 1.5)]
+        yield [(10, 20, 2.5)]
+
+lens.load(Loader())
+```
+
+Frame-like sources are read through item access and `tolist()` or
+`to_list()`. No array library is imported by `load` itself. The narrower
+`append`, `append_batch`, `append_array`, `append_frame`, `append_nd` and
+`copy_csv` methods stay for direct calls.
+
 ## Install
 
 ```sh
 uv pip install taudb
+uv pip install "taudb[data]"    # with numpy and pandas
 ```
 
-Wheels are stable-ABI (`abi3`, CPython 3.10 and newer): one wheel per operating
-system and architecture. An sdist is published for other platforms.
+Wheels are stable-ABI (`abi3`, CPython 3.10 and newer) for Linux x86_64 and
+ARM, macOS x86_64 and ARM, and Windows x86_64. An sdist is published as the
+fallback for other platforms. Building from sdist needs a Rust toolchain.
 
 ## Lens semantics
 
