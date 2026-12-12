@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.3.0](https://github.com/bxrne/tau/compare/pytau-v0.2.0...pytau-v0.3.0) (2026-12-12)
+
+
+### Features
+
+* **query:** pin as_of reads across lens types ([0599a5e](https://github.com/bxrne/tau/commit/0599a5ef538ff8400c7dbbad256e6fa05f25c8e1))
+
+
+### Bug Fixes
+
+* **deps:** resolve Dependabot alerts for Pillow, soupsieve and css-what ([d79a6ac](https://github.com/bxrne/tau/commit/d79a6ac7560c79e5ebdf17417cf71165bf4628b8))
+
 ## [0.2.0](https://github.com/bxrne/tau/compare/pytau-v1.0.0...pytau-v0.2.0) (2026-12-09)
 
 

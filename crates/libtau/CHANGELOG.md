@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.1.0](https://github.com/bxrne/tau/compare/libtau-v1.0.0...libtau-v1.1.0) (2026-12-12)
+
+
+### Features
+
+* **query:** pin as_of reads across lens types ([0599a5e](https://github.com/bxrne/tau/commit/0599a5ef538ff8400c7dbbad256e6fa05f25c8e1))
+
 ## [1.0.0](https://github.com/bxrne/tau/compare/libtau-v0.9.0...libtau-v1.0.0) (2026-12-08)
 
 
