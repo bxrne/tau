@@ -96,6 +96,8 @@ S:<crc32> <schema op>
 
 A line with a bad checksum is skipped. Multiple local engines can share one WAL file as core and replicas; see [Distribution](/concepts/distribution/).
 
+With the optional `signing` feature each line also carries hybrid Ed25519 and ML-DSA-65 signatures plus a SHA-256 chain value, headed by a genesis line with the public keys. Signed replay verifies every line and fails hard on tampering; see [Distribution](/concepts/distribution/#trust).
+
 ### Checkpoints
 
 Compaction shrinks the layers of a lens. It does not force a disk rewrite every time. A checkpoint runs every 8 compactions, or sooner when the WAL size cap is reached. For the memory backend it rewrites the WAL to a snapshot of live state. For the disk backend it flushes the memtable to a run and cuts the WAL back to its schema lines.

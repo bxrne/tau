@@ -170,10 +170,73 @@ where
         let mut wal = Wal::open(path)?;
         {
             let _guard = wal.lock_exclusive()?;
-            let (offset, _) = wal.replay_range(&mut store, 0)?;
+            let (offset, _, state) = wal.replay_range_stateful(&mut store, 0)?;
+            wal.adopt_replay_state(state);
             wal.set_accounted(offset)?;
         }
         Ok(Self::with_wal(store, wal))
+    }
+
+    /// Open a signed WAL for writing. Replay verifies every signature and
+    /// the hash chain before the database serves reads.
+    ///
+    /// # Errors
+    ///
+    /// Returns the I/O error of opening or replaying the WAL, or an
+    /// invalid-data error on verification failure or key mismatch.
+    #[cfg(feature = "signing")]
+    pub fn open_signed(
+        mut store: impl Store<V> + 'static,
+        path: impl AsRef<Path>,
+        key: crate::signing::HybridSigningKey,
+    ) -> io::Result<Self>
+    where
+        V: Codec,
+    {
+        let mut wal = Wal::open_signed(path, key)?;
+        {
+            let _guard = wal.lock_exclusive()?;
+            let (offset, _, state) = wal.replay_range_stateful(&mut store, 0)?;
+            wal.adopt_replay_state(state);
+            wal.set_accounted(offset)?;
+        }
+        Ok(Self::with_wal(store, wal))
+    }
+
+    /// Open a signed WAL read-only. Verification uses the genesis key
+    /// embedded in the file.
+    ///
+    /// # Errors
+    ///
+    /// Returns the I/O error of opening or replaying the WAL, or an
+    /// invalid-data error on verification failure.
+    #[cfg(feature = "signing")]
+    pub fn open_verifying(
+        mut store: impl Store<V> + 'static,
+        path: impl AsRef<Path>,
+    ) -> io::Result<Self>
+    where
+        V: Codec,
+    {
+        let mut wal = Wal::open_verifying(path)?;
+        {
+            let _guard = wal.lock_exclusive()?;
+            let (offset, _, state) = wal.replay_range_stateful(&mut store, 0)?;
+            wal.adopt_replay_state(state);
+            wal.set_accounted(offset)?;
+        }
+        Ok(Self::with_wal(store, wal))
+    }
+
+    /// Signing key of the attached WAL, if it is a signed writer WAL.
+    #[cfg(feature = "signing")]
+    #[must_use]
+    pub fn wal_signer_key(&self) -> Option<Arc<crate::signing::HybridSigningKey>> {
+        self.wal.as_ref().and_then(|wal| {
+            wal.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .signer_key()
+        })
     }
 
     /// Cheap fingerprint check. True when the WAL may have changed on disk.

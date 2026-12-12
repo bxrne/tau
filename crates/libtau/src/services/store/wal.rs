@@ -43,6 +43,11 @@ use std::collections::HashSet;
 use crate::crc32;
 use crate::model::{Layer, LayerId, Tau, Timestamp};
 use crate::services::store::Store;
+#[cfg(feature = "signing")]
+use crate::signing::{
+    HybridSignature, HybridSigningKey, HybridVerifyingKey, b64_decode, b64_encode, hex_decode,
+    hex_encode, random_hex, sha256,
+};
 
 /// Encode a single value `V` to/from a string token with no whitespace or
 /// colons. Implementations ship for the primitive numeric types below.
@@ -270,6 +275,370 @@ pub(crate) enum WalRefresh {
     Rebuilt(Vec<String>),
 }
 
+/// Signing replay state carried between `replay_range_stateful` calls.
+#[cfg(feature = "signing")]
+pub(crate) type ReplayState = (Option<HybridVerifyingKey>, Option<[u8; 32]>);
+#[cfg(not(feature = "signing"))]
+pub(crate) type ReplayState = ();
+
+/// Stub verifier type without the signing feature.
+#[cfg(not(feature = "signing"))]
+type ReplayVerifier = ();
+
+/// Open mode for `Wal::open_inner`: (signer, expects signed lines).
+#[cfg(feature = "signing")]
+type WalOpenMode = (Option<Arc<HybridSigningKey>>, bool);
+#[cfg(not(feature = "signing"))]
+type WalOpenMode = ();
+
+#[cfg(feature = "signing")]
+const SIGN_DOMAIN: &str = "tau-wal-sign-v1";
+
+#[cfg(feature = "signing")]
+fn invalid_data(msg: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg.to_string())
+}
+
+#[cfg(feature = "signing")]
+fn chain_next(prev: [u8; 32], core: &str, ed: &[u8], pq: &[u8]) -> [u8; 32] {
+    let mut data = Vec::with_capacity(
+        prev.len()
+            .saturating_add(core.len())
+            .saturating_add(ed.len())
+            .saturating_add(pq.len())
+            .saturating_add(2),
+    );
+    data.extend_from_slice(&prev);
+    data.push(0);
+    data.extend_from_slice(core.as_bytes());
+    data.push(0);
+    data.extend_from_slice(ed);
+    data.extend_from_slice(pq);
+    sha256(&data)
+}
+
+#[cfg(feature = "signing")]
+fn signed_entry_message(prev_hex: &str, core: &str) -> String {
+    format!("{SIGN_DOMAIN}\n{prev_hex}\n{core}")
+}
+
+#[cfg(feature = "signing")]
+fn signed_anchor_message(core: &str) -> String {
+    format!("{SIGN_DOMAIN}\n{core}")
+}
+
+/// Split a signed entry line into (core line, prev-chain hex, Ed25519 sig,
+/// ML-DSA sig). The auth trail is `@1 <prev> <ed_sig_hex> <pq_sig_b64>`.
+#[cfg(feature = "signing")]
+fn split_signed_line(
+    line: &str,
+) -> Option<(&str, String, [u8; crate::signing::ED_SIG_LEN], Vec<u8>)> {
+    let mut parts = line.rsplitn(5, ' ');
+    let pq_token = parts.next()?;
+    let ed_token = parts.next()?;
+    let prev_hex = parts.next()?.to_string();
+    if parts.next()? != "@1" {
+        return None;
+    }
+    let core = parts.next()?;
+    if core.is_empty() || prev_hex.len() != 64 || ed_token.len() != 128 {
+        return None;
+    }
+    let prev = hex_decode(&prev_hex)?;
+    if prev.len() != 32 {
+        return None;
+    }
+    let ed_bytes = hex_decode(ed_token)?;
+    let ed: [u8; crate::signing::ED_SIG_LEN] = ed_bytes.try_into().ok()?;
+    let pq = b64_decode(pq_token)?;
+    if pq.len() != crate::signing::PQ_SIG_LEN {
+        return None;
+    }
+    Some((core, prev_hex, ed, pq))
+}
+
+#[cfg(feature = "signing")]
+fn is_signed_line(line: &str) -> bool {
+    line.starts_with("G1 ") || line.starts_with("R1 ") || split_signed_line(line).is_some()
+}
+
+/// Parse a `G1` genesis or `R1` rotation-anchor line into the embedded
+/// verifying key, the exact core text that was signed, and the signatures.
+#[cfg(feature = "signing")]
+fn parse_anchor(line: &str) -> io::Result<(HybridVerifyingKey, String, HybridSignature)> {
+    let tokens: Vec<&str> = line.split(' ').collect();
+    let is_genesis = tokens.first().copied() == Some("G1");
+    let core_len: usize = if is_genesis { 4 } else { 5 };
+    if tokens.len() != core_len.saturating_add(2) {
+        return Err(invalid_data("malformed signed WAL anchor"));
+    }
+    let ed_bytes_vec = hex_decode(tokens.get(2).copied().unwrap_or_default())
+        .ok_or_else(|| invalid_data("malformed anchor Ed25519 key"))?;
+    let ed: [u8; crate::signing::ED_PUB_LEN] = ed_bytes_vec
+        .try_into()
+        .map_err(|_| invalid_data("malformed anchor Ed25519 key"))?;
+    let pq = b64_decode(tokens.get(3).copied().unwrap_or_default())
+        .ok_or_else(|| invalid_data("malformed anchor ML-DSA key"))?;
+    let vk = HybridVerifyingKey::from_parts(ed, &pq)
+        .ok_or_else(|| invalid_data("malformed anchor public keys"))?;
+    let ed_sig_vec = hex_decode(tokens.get(core_len).copied().unwrap_or_default())
+        .ok_or_else(|| invalid_data("malformed anchor Ed25519 signature"))?;
+    let ed_sig: [u8; crate::signing::ED_SIG_LEN] = ed_sig_vec
+        .try_into()
+        .map_err(|_| invalid_data("malformed anchor Ed25519 signature"))?;
+    let pq_sig = b64_decode(
+        tokens
+            .get(core_len.saturating_add(1))
+            .copied()
+            .unwrap_or_default(),
+    )
+    .ok_or_else(|| invalid_data("malformed anchor ML-DSA signature"))?;
+    if pq_sig.len() != crate::signing::PQ_SIG_LEN {
+        return Err(invalid_data("malformed anchor ML-DSA signature"));
+    }
+    let core = tokens.get(..core_len).unwrap_or(&[]).join(" ");
+    Ok((
+        vk,
+        core,
+        HybridSignature {
+            ed: ed_sig,
+            pq: pq_sig,
+        },
+    ))
+}
+
+/// Build a signed anchor line. `G1 <file_id> <ed_hex> <pq_b64>` for genesis;
+/// `R1 <file_id> <ed_hex> <pq_b64> <prev_file_chain_hex>` for rotation.
+/// Returns the line and the chain value it establishes.
+#[cfg(feature = "signing")]
+fn anchor_line(
+    signer: &HybridSigningKey,
+    kind: &str,
+    prev_file_chain_hex: Option<&str>,
+) -> io::Result<(String, [u8; 32])> {
+    let vk = signer.verifying_key();
+    let file_id = random_hex(16)?;
+    let core = prev_file_chain_hex.map_or_else(
+        || {
+            format!(
+                "{kind} {file_id} {} {}",
+                hex_encode(&vk.ed_bytes()),
+                b64_encode(vk.pq_bytes())
+            )
+        },
+        |prev| {
+            format!(
+                "{kind} {file_id} {} {} {prev}",
+                hex_encode(&vk.ed_bytes()),
+                b64_encode(vk.pq_bytes())
+            )
+        },
+    );
+    let msg = signed_anchor_message(&core);
+    let sig = signer.sign(msg.as_bytes());
+    let line = format!("{core} {} {}", hex_encode(&sig.ed), b64_encode(&sig.pq));
+    Ok((line, sha256(msg.as_bytes())))
+}
+
+/// Sign `core` under `signer`, advancing `chain`. Returns the full line.
+#[cfg(feature = "signing")]
+fn sign_with_chain(signer: &HybridSigningKey, chain: &mut [u8; 32], core: &str) -> String {
+    let prev_hex = hex_encode(chain);
+    let msg = signed_entry_message(&prev_hex, core);
+    let sig = signer.sign(msg.as_bytes());
+    *chain = chain_next(*chain, core, &sig.ed, &sig.pq);
+    format!(
+        "{core} @1 {prev_hex} {} {}",
+        hex_encode(&sig.ed),
+        b64_encode(&sig.pq)
+    )
+}
+
+/// Stateful verifier for signed WAL replay. Walks genesis/anchor lines and
+/// entry lines, checking signatures and the hash chain. Any failure is a
+/// hard error: signed replay never skips a line silently.
+#[cfg(feature = "signing")]
+pub(crate) struct ReplayVerifier {
+    trusted: Option<HybridVerifyingKey>,
+    chain: Option<[u8; 32]>,
+}
+
+#[cfg(feature = "signing")]
+impl ReplayVerifier {
+    const fn new(trusted: Option<HybridVerifyingKey>, chain: Option<[u8; 32]>) -> Self {
+        Self { trusted, chain }
+    }
+
+    fn state(&self) -> ReplayState {
+        (self.trusted.clone(), self.chain)
+    }
+
+    fn verify_line(&mut self, line: &str) -> io::Result<Option<String>> {
+        if line.starts_with("G1 ") || line.starts_with("R1 ") {
+            self.verify_anchor(line)?;
+            Ok(None)
+        } else {
+            self.verify_entry(line)
+        }
+    }
+
+    fn verify_anchor(&mut self, line: &str) -> io::Result<()> {
+        if self.chain.is_some() {
+            return Err(invalid_data("duplicate genesis/anchor in signed WAL"));
+        }
+        let (vk, core, sig) = parse_anchor(line)?;
+        let msg = signed_anchor_message(&core);
+        if !vk.verify(msg.as_bytes(), &sig) {
+            return Err(invalid_data("signed WAL anchor signature invalid"));
+        }
+        if let Some(existing) = &self.trusted
+            && existing != &vk
+        {
+            return Err(invalid_data(
+                "signed WAL anchor signer does not match trusted signer",
+            ));
+        }
+        self.trusted = Some(vk);
+        self.chain = Some(sha256(msg.as_bytes()));
+        Ok(())
+    }
+
+    fn verify_entry(&mut self, line: &str) -> io::Result<Option<String>> {
+        let trusted = self
+            .trusted
+            .clone()
+            .ok_or_else(|| invalid_data("signed WAL entry before genesis"))?;
+        let chain = self
+            .chain
+            .ok_or_else(|| invalid_data("signed WAL entry before genesis"))?;
+        let (core, prev_hex, ed, pq) =
+            split_signed_line(line).ok_or_else(|| invalid_data("unsigned entry in signed WAL"))?;
+        let prev_bytes = hex_decode(&prev_hex)
+            .and_then(|v| <[u8; 32]>::try_from(v.as_slice()).ok())
+            .ok_or_else(|| invalid_data("malformed chain value in signed WAL"))?;
+        if prev_bytes != chain {
+            return Err(invalid_data("signed WAL hash chain broken"));
+        }
+        let msg = signed_entry_message(&prev_hex, core);
+        let sig = HybridSignature { ed, pq: pq.clone() };
+        if !trusted.verify(msg.as_bytes(), &sig) {
+            return Err(invalid_data("signed WAL entry signature invalid"));
+        }
+        self.chain = Some(chain_next(chain, core, &ed, &pq));
+        Ok(Some(core.to_string()))
+    }
+}
+
+/// Cheap writer-side chain scan for `open_signed` on an existing file.
+/// Walks prev-chain fields without verifying signatures; the replay that
+/// follows in `Database::open_signed` verifies every signature before reads
+/// are served. Returns the trusted key, current chain value, and the byte
+/// offset of a torn (unterminated) final line when one is present.
+#[cfg(feature = "signing")]
+fn scan_writer_chain(
+    path: &Path,
+    signer: Option<&HybridSigningKey>,
+) -> io::Result<(HybridVerifyingKey, [u8; 32], Option<u64>)> {
+    let file = File::open(path)?;
+    let mut reader = BufReader::new(file);
+    let mut trusted: Option<HybridVerifyingKey> = None;
+    let mut chain: Option<[u8; 32]> = None;
+    let mut buf = String::new();
+    let mut offset: u64 = 0;
+    let mut torn_start: Option<u64> = None;
+    loop {
+        buf.clear();
+        let line_start = offset;
+        let n = reader.read_line(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        offset = offset.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+        if !buf.ends_with('\n') {
+            torn_start = Some(line_start);
+            break;
+        }
+        let line = buf.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with("G1 ") || line.starts_with("R1 ") {
+            if chain.is_some() {
+                return Err(invalid_data("duplicate genesis/anchor in signed WAL"));
+            }
+            let (vk, core, _sig) = parse_anchor(line)?;
+            if let Some(signer_key) = signer
+                && vk != signer_key.verifying_key()
+            {
+                return Err(invalid_data(
+                    "signing key does not match WAL genesis signer",
+                ));
+            }
+            trusted = Some(vk);
+            chain = Some(sha256(signed_anchor_message(&core).as_bytes()));
+            continue;
+        }
+        let cur = chain.ok_or_else(|| invalid_data("signed WAL missing genesis line"))?;
+        let (core, prev_hex, ed, pq) = split_signed_line(line)
+            .ok_or_else(|| invalid_data("not a signed WAL (missing genesis line)"))?;
+        let prev_bytes = hex_decode(&prev_hex)
+            .and_then(|v| <[u8; 32]>::try_from(v.as_slice()).ok())
+            .ok_or_else(|| invalid_data("malformed chain value in signed WAL"))?;
+        if prev_bytes != cur {
+            return Err(invalid_data("signed WAL hash chain broken"));
+        }
+        chain = Some(chain_next(cur, core, &ed, &pq));
+    }
+    let trusted = trusted.ok_or_else(|| invalid_data("not a signed WAL (missing genesis line)"))?;
+    let chain = chain.ok_or_else(|| invalid_data("not a signed WAL (missing genesis line)"))?;
+    Ok((trusted, chain, torn_start))
+}
+
+/// Write a fresh genesis line to `file` and sync it. Returns the trusted
+/// key, the genesis chain value, and the number of bytes written.
+#[cfg(feature = "signing")]
+fn write_genesis_line(
+    file: &mut File,
+    signer: &HybridSigningKey,
+) -> io::Result<(HybridVerifyingKey, [u8; 32], u64)> {
+    let (line, chain0) = anchor_line(signer, "G1", None)?;
+    file.write_all(line.as_bytes())?;
+    file.write_all(b"\n")?;
+    file.sync_data()?;
+    let added = u64::try_from(line.len())
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    Ok((signer.verifying_key(), chain0, added))
+}
+
+/// True when the first line of the file ends with a newline.
+#[cfg(feature = "signing")]
+fn file_first_line_complete(path: &Path) -> io::Result<bool> {
+    let mut reader = BufReader::new(File::open(path)?);
+    let mut buf = String::new();
+    let n = reader.read_line(&mut buf)?;
+    Ok(n > 0 && buf.ends_with('\n'))
+}
+
+/// True when the first non-empty line of the file at `path` is a signed WAL
+/// genesis or anchor line. Used to pick verifying vs unsigned open on restore.
+#[cfg(feature = "signing")]
+pub(crate) fn wal_file_is_signed(path: &Path) -> io::Result<bool> {
+    let file = File::open(path)?;
+    let mut reader = BufReader::new(file);
+    let mut buf = String::new();
+    loop {
+        buf.clear();
+        if reader.read_line(&mut buf)? == 0 {
+            return Ok(false);
+        }
+        let line = buf.trim();
+        if !line.is_empty() {
+            return Ok(line.starts_with("G1 ") || line.starts_with("R1 "));
+        }
+    }
+}
+
 /// RAII exclusive flock on the WAL sidecar lock file.
 pub(crate) struct FlockGuard {
     file: Arc<File>,
@@ -315,6 +684,14 @@ pub struct Wal {
     accounted_len: u64,
     file_dev: u64,
     file_ino: u64,
+    #[cfg(feature = "signing")]
+    signer: Option<Arc<HybridSigningKey>>,
+    #[cfg(feature = "signing")]
+    expecting_signed: bool,
+    #[cfg(feature = "signing")]
+    trusted: Option<HybridVerifyingKey>,
+    #[cfg(feature = "signing")]
+    chain: Option<[u8; 32]>,
 }
 
 /// Find the newest archive (`<path>.<suffix>`) for a live WAL path.
@@ -415,6 +792,106 @@ impl Wal {
     ///
     /// Returns the I/O error when the file cannot be opened or created.
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
+        #[cfg(feature = "signing")]
+        let mode: WalOpenMode = (None, false);
+        #[cfg(not(feature = "signing"))]
+        let mode: WalOpenMode = ();
+        Self::open_inner(path, mode)
+    }
+
+    /// Open (or create) the WAL at `path` in signed writer mode. A new file
+    /// gets a genesis line for `key`. An existing file must be signed by the
+    /// same key.
+    ///
+    /// # Errors
+    ///
+    /// Returns the I/O error of opening the file, or an invalid-data error
+    /// when the existing file is unsigned or signed by a different key.
+    #[cfg(feature = "signing")]
+    pub fn open_signed(path: impl AsRef<Path>, key: HybridSigningKey) -> io::Result<Self> {
+        Self::open_inner(path, (Some(Arc::new(key)), true))
+    }
+
+    /// Open (or create) the WAL at `path` in verifying read-only mode.
+    /// Appends fail; replay verifies signatures against the genesis key
+    /// embedded in the file.
+    ///
+    /// # Errors
+    ///
+    /// Returns the I/O error of opening the file.
+    #[cfg(feature = "signing")]
+    pub fn open_verifying(path: impl AsRef<Path>) -> io::Result<Self> {
+        Self::open_inner(path, (None, true))
+    }
+
+    #[cfg(feature = "signing")]
+    fn open_inner(path: impl AsRef<Path>, mode: WalOpenMode) -> io::Result<Self> {
+        let (signer, expecting_signed) = mode;
+        let path = path.as_ref().to_path_buf();
+        let lock_file = Arc::new(
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(Self::lock_path(&path))?,
+        );
+        let (file, file_dev, file_ino, accounted_len, trusted, chain) = {
+            let _guard = FlockGuard::new(lock_file.clone())?;
+            if !path.exists()
+                && let Some(archive) = newest_archive(&path)
+            {
+                fs::copy(&archive, &path)?;
+            }
+            let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
+            let (dev, ino, mut len) = Self::file_identity(&path)?;
+            let mut trusted: Option<HybridVerifyingKey> = None;
+            let mut chain: Option<[u8; 32]> = None;
+            if expecting_signed && let Some(signer_key) = &signer {
+                if len == 0 || !file_first_line_complete(&path)? {
+                    // New file, or a genesis write torn by a crash before
+                    // its newline landed. Start over with a fresh genesis.
+                    if len > 0 {
+                        file.set_len(0)?;
+                    }
+                    let (t, c, added) = write_genesis_line(&mut file, signer_key)?;
+                    len = added;
+                    trusted = Some(t);
+                    chain = Some(c);
+                } else {
+                    let (t, c, torn) = scan_writer_chain(&path, Some(signer_key))?;
+                    if let Some(off) = torn {
+                        // Drop the torn tail. The next append would splice
+                        // onto it and break the chain for every reader.
+                        file.set_len(off)?;
+                        file.sync_data()?;
+                        len = off;
+                    }
+                    trusted = Some(t);
+                    chain = Some(c);
+                }
+            }
+            (file, dev, ino, len, trusted, chain)
+        };
+        Ok(Self {
+            writer: BufWriter::with_capacity(256 * 1024, file),
+            path,
+            fsync_each: true,
+            poisoned: false,
+            scratch: String::with_capacity(256),
+            max_bytes: None,
+            injector: None,
+            lock_file,
+            accounted_len,
+            file_dev,
+            file_ino,
+            signer,
+            expecting_signed,
+            trusted,
+            chain,
+        })
+    }
+
+    #[cfg(not(feature = "signing"))]
+    fn open_inner(path: impl AsRef<Path>, _mode: WalOpenMode) -> io::Result<Self> {
         let path = path.as_ref().to_path_buf();
         let lock_file = Arc::new(
             OpenOptions::new()
@@ -449,6 +926,122 @@ impl Wal {
             file_dev,
             file_ino,
         })
+    }
+
+    /// The signing key of a signed writer WAL, if any. Used by backup so a
+    /// signed database produces a signed backup file.
+    #[cfg(feature = "signing")]
+    #[must_use]
+    pub fn signer_key(&self) -> Option<Arc<HybridSigningKey>> {
+        self.signer.clone()
+    }
+
+    /// Whether this WAL expects and verifies signed lines.
+    #[cfg(feature = "signing")]
+    #[must_use]
+    pub const fn expects_signed(&self) -> bool {
+        self.expecting_signed
+    }
+
+    #[cfg(feature = "signing")]
+    fn replay_verifier(&self, from: u64) -> ReplayVerifier {
+        let chain = if from == 0 { None } else { self.chain };
+        ReplayVerifier::new(self.trusted.clone(), chain)
+    }
+
+    #[cfg(not(feature = "signing"))]
+    #[allow(clippy::unused_self)]
+    const fn replay_verifier(&self, _from: u64) -> ReplayVerifier {}
+
+    #[cfg(feature = "signing")]
+    fn replay_state_of(verifier: &ReplayVerifier) -> ReplayState {
+        verifier.state()
+    }
+
+    #[cfg(not(feature = "signing"))]
+    #[allow(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "stub mirrors the signing signature"
+    )]
+    const fn replay_state_of(_verifier: &ReplayVerifier) -> ReplayState {}
+
+    /// Adopt signing state produced by a verified replay.
+    #[allow(
+        clippy::missing_const_for_fn,
+        clippy::needless_pass_by_ref_mut,
+        clippy::unused_self,
+        reason = "no-op without the signing feature"
+    )]
+    pub(crate) fn adopt_replay_state(&mut self, state: ReplayState) {
+        #[cfg(feature = "signing")]
+        {
+            self.trusted = state.0;
+            self.chain = state.1;
+        }
+        #[cfg(not(feature = "signing"))]
+        {
+            let () = state;
+        }
+    }
+
+    /// Prepare one replay line: verify it when signed modes are in play and
+    /// return its core text. `None` means a consumed genesis/anchor line.
+    #[cfg(feature = "signing")]
+    fn prepare_replay_line(
+        &self,
+        verifier: &mut ReplayVerifier,
+        line: &str,
+    ) -> io::Result<Option<String>> {
+        if self.expecting_signed {
+            verifier.verify_line(line)
+        } else if is_signed_line(line) {
+            Err(invalid_data(
+                "signed WAL opened without signing; use open_wal_signed or open_wal_verifying",
+            ))
+        } else {
+            Ok(Some(line.to_string()))
+        }
+    }
+
+    #[cfg(not(feature = "signing"))]
+    #[allow(
+        clippy::unnecessary_wraps,
+        clippy::unused_self,
+        reason = "stub mirrors the signing signature"
+    )]
+    fn prepare_replay_line(&self, _verifier: &mut (), line: &str) -> io::Result<Option<String>> {
+        Ok(Some(line.to_string()))
+    }
+
+    /// Wrap `core` with its auth trail in signed mode; identity otherwise.
+    #[cfg(feature = "signing")]
+    fn emit_record(&mut self, core: String) -> io::Result<String> {
+        if !self.expecting_signed {
+            return Ok(core);
+        }
+        let signer = self.signer.clone().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "signed WAL opened read-only",
+            )
+        })?;
+        let mut chain = self
+            .chain
+            .ok_or_else(|| invalid_data("signed WAL chain not established; replay first"))?;
+        let line = sign_with_chain(&signer, &mut chain, &core);
+        self.chain = Some(chain);
+        Ok(line)
+    }
+
+    #[cfg(not(feature = "signing"))]
+    #[allow(
+        clippy::needless_pass_by_ref_mut,
+        clippy::unnecessary_wraps,
+        clippy::unused_self,
+        reason = "stub mirrors the signing signature"
+    )]
+    const fn emit_record(&mut self, core: String) -> io::Result<String> {
+        Ok(core)
     }
 
     /// Toggle per-record `fsync`.
@@ -522,7 +1115,7 @@ impl Wal {
     pub(crate) fn append_unlocked<V: Codec>(&mut self, entry: &WalEntry<V>) -> io::Result<()> {
         self.ensure_healthy()?;
         self.check_write_fault()?;
-        let mut line = entry.serialise();
+        let mut line = self.emit_record(entry.serialise())?;
         line.push('\n');
         let n = u64::try_from(line.len()).unwrap_or(u64::MAX);
         let write_r = self.writer.write_all(line.as_bytes());
@@ -579,11 +1172,13 @@ impl Wal {
         }
         let checksum = checksum_str(&self.scratch);
         let payload = std::mem::take(&mut self.scratch);
-        // Fold the checksum prefix and trailing newline into the same buffer
-        // so one write_all emits the whole record.
-        let _ = writeln!(&mut self.scratch, "{checksum} {payload}");
-        let n = u64::try_from(self.scratch.len()).unwrap_or(u64::MAX);
-        let write_r = self.writer.write_all(self.scratch.as_bytes());
+        // Fold the checksum prefix into the same buffer, then emit the
+        // record (signed trail appended in signed mode) in one write_all.
+        let core = format!("{checksum} {payload}");
+        let mut line = self.emit_record(core)?;
+        line.push('\n');
+        let n = u64::try_from(line.len()).unwrap_or(u64::MAX);
+        let write_r = self.writer.write_all(line.as_bytes());
         if write_r.is_ok() {
             self.accounted_len = self.accounted_len.saturating_add(n);
         }
@@ -618,12 +1213,33 @@ impl Wal {
     where
         V: Codec + Clone + Send + Sync + 'static,
     {
+        let (offset, schemas, _state) = self.replay_range_stateful(store, from)?;
+        Ok((offset, schemas))
+    }
+
+    /// Like [`Wal::replay_range`], plus the signing replay state at the end
+    /// of the range. Callers adopt the state so tail refreshes continue the
+    /// hash chain. In signed modes every line is verified; a bad signature,
+    /// a broken chain, or an unsigned line is a hard error.
+    #[allow(
+        clippy::let_unit_value,
+        reason = "verifier is () without the signing feature"
+    )]
+    pub(crate) fn replay_range_stateful<V>(
+        &self,
+        store: &mut dyn Store<V>,
+        from: u64,
+    ) -> io::Result<(u64, Vec<String>, ReplayState)>
+    where
+        V: Codec + Clone + Send + Sync + 'static,
+    {
         let file = File::open(&self.path)?;
         let mut reader = BufReader::new(file);
         let mut schemas = Vec::new();
         let mut offset: u64 = 0;
         let mut consumed: u64 = from;
         let mut buf = String::new();
+        let mut verifier = self.replay_verifier(from);
         loop {
             buf.clear();
             let n = reader.read_line(&mut buf)?;
@@ -639,10 +1255,14 @@ impl Wal {
             if line_start < from {
                 continue;
             }
-            let line = buf.trim();
-            if line.is_empty() {
+            let trimmed = buf.trim();
+            if trimmed.is_empty() {
                 continue;
             }
+            let Some(core_owned) = self.prepare_replay_line(&mut verifier, trimmed)? else {
+                continue;
+            };
+            let line = core_owned.as_str();
             if let Some(rest) = line.strip_prefix("S:") {
                 validate_schema_checksum(rest, &mut schemas);
                 if let Some((_, op_text)) = rest.split_once(' ')
@@ -672,7 +1292,7 @@ impl Wal {
                 })?;
             }
         }
-        Ok((consumed, schemas))
+        Ok((consumed, schemas, Self::replay_state_of(&verifier)))
     }
 
     /// Bring `store` in line with the WAL file at `self.path`. Caller must
@@ -688,14 +1308,16 @@ impl Wal {
             return Ok(WalRefresh::Unchanged);
         }
         if dev == self.file_dev && ino == self.file_ino && len > self.accounted_len {
-            let (offset, schemas) = self.replay_range(store, self.accounted_len)?;
+            let (offset, schemas, state) = self.replay_range_stateful(store, self.accounted_len)?;
+            self.adopt_replay_state(state);
             self.accounted_len = offset;
             return Ok(WalRefresh::Appended(schemas));
         }
         for name in store.lens_names() {
             store.drop_lens(&name);
         }
-        let (offset, schemas) = self.replay_range(store, 0)?;
+        let (offset, schemas, state) = self.replay_range_stateful(store, 0)?;
+        self.adopt_replay_state(state);
         // The buffered writer may still point at a rotated-away inode.
         // Reopen by path so later appends land in the live file.
         let file = OpenOptions::new().append(true).open(&self.path)?;
@@ -725,8 +1347,11 @@ impl Wal {
         self.scratch.clear();
         // One write_all for the complete record, like the data path.
         let _ = writeln!(&mut self.scratch, "S:{ck} {op_text}");
-        let n = u64::try_from(self.scratch.len()).unwrap_or(u64::MAX);
-        let write_r = self.writer.write_all(self.scratch.as_bytes());
+        let core = self.scratch.trim_end().to_string();
+        let mut line = self.emit_record(core)?;
+        line.push('\n');
+        let n = u64::try_from(line.len()).unwrap_or(u64::MAX);
+        let write_r = self.writer.write_all(line.as_bytes());
         if write_r.is_ok() {
             self.accounted_len = self.accounted_len.saturating_add(n);
         }
@@ -761,6 +1386,31 @@ impl Wal {
     ///
     /// Returns the I/O error of reading the log.
     pub fn replay_schemas(&self) -> io::Result<Vec<String>> {
+        #[cfg(feature = "signing")]
+        if self.expecting_signed {
+            let mut verifier = self.replay_verifier(0);
+            let file = File::open(&self.path)?;
+            let mut reader = BufReader::new(file);
+            let mut stmts = Vec::new();
+            let mut buf = String::new();
+            loop {
+                buf.clear();
+                if reader.read_line(&mut buf)? == 0 || !buf.ends_with('\n') {
+                    break;
+                }
+                let trimmed = buf.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Some(core) = self.prepare_replay_line(&mut verifier, trimmed)? else {
+                    continue;
+                };
+                if let Some(rest) = core.strip_prefix("S:") {
+                    validate_schema_checksum(rest, &mut stmts);
+                }
+            }
+            return Ok(stmts);
+        }
         let file = File::open(&self.path)?;
         let reader = BufReader::new(file);
         let mut stmts = Vec::new();
@@ -768,6 +1418,12 @@ impl Wal {
         for line in reader.lines() {
             let line = line?;
             let trimmed = line.trim();
+            #[cfg(feature = "signing")]
+            if !self.expecting_signed && is_signed_line(trimmed) {
+                return Err(invalid_data(
+                    "signed WAL opened without signing; use open_wal_signed or open_wal_verifying",
+                ));
+            }
             if let Some(rest) = trimmed.strip_prefix("S:") {
                 validate_schema_checksum(rest, &mut stmts);
             }
@@ -804,14 +1460,54 @@ impl Wal {
         self.writer.flush()?;
 
         let tmp = PathBuf::from(format!("{}.tmp", self.path.display()));
+        #[allow(unused_mut)]
+        let mut rotated_chain: Option<[u8; 32]> = None;
         {
             let tmp_file = File::create(&tmp)?;
             let mut writer = BufWriter::new(tmp_file);
-            for line in raw_schema_lines {
-                writeln!(writer, "{line}")?;
+            #[cfg(feature = "signing")]
+            if self.expecting_signed {
+                // Signed rotation: an R1 anchor names the previous file's
+                // final chain value; schema ops and live entries are
+                // re-signed by this writer under a fresh chain.
+                let signer = self.signer.clone().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "signed WAL opened read-only",
+                    )
+                })?;
+                let prev_chain = self
+                    .chain
+                    .ok_or_else(|| invalid_data("signed WAL chain not established"))?;
+                let (anchor, mut chain) =
+                    anchor_line(&signer, "R1", Some(&hex_encode(&prev_chain)))?;
+                writeln!(writer, "{anchor}")?;
+                for line in raw_schema_lines {
+                    let core = split_signed_line(line)
+                        .map_or_else(|| line.trim().to_string(), |(c, _, _, _)| c.to_string());
+                    writeln!(writer, "{}", sign_with_chain(&signer, &mut chain, &core))?;
+                }
+                for entry in entries {
+                    let core = entry.serialise();
+                    writeln!(writer, "{}", sign_with_chain(&signer, &mut chain, &core))?;
+                }
+                rotated_chain = Some(chain);
+            } else {
+                for line in raw_schema_lines {
+                    writeln!(writer, "{line}")?;
+                }
+                for entry in entries {
+                    write_data_line(&mut writer, entry)?;
+                }
             }
-            for entry in entries {
-                write_data_line(&mut writer, entry)?;
+            #[cfg(not(feature = "signing"))]
+            {
+                for line in raw_schema_lines {
+                    writeln!(writer, "{line}")?;
+                }
+                for entry in entries {
+                    write_data_line(&mut writer, entry)?;
+                }
             }
             writer.flush()?;
             writer.get_ref().sync_data()?;
@@ -826,6 +1522,12 @@ impl Wal {
         self.writer = BufWriter::with_capacity(256 * 1024, file);
         // The fresh file handle is a reopen: any earlier poison is void.
         self.poisoned = false;
+        #[cfg(feature = "signing")]
+        if let Some(c) = rotated_chain {
+            self.chain = Some(c);
+        }
+        #[cfg(not(feature = "signing"))]
+        let _ = rotated_chain;
         self.update_fingerprint_from_path()?;
         Ok(())
     }
@@ -1431,5 +2133,218 @@ mod tests {
         );
         let mut reopened = Wal::open(tmp.path()).unwrap();
         reopened.append(&entry).unwrap();
+    }
+
+    #[cfg(feature = "signing")]
+    fn signing_key(byte: u8) -> crate::signing::HybridSigningKey {
+        crate::signing::HybridSigningKey::from_seed_bytes([byte; crate::signing::SEED_LEN])
+    }
+
+    #[cfg(feature = "signing")]
+    fn signed_entry() -> WalEntry<i64> {
+        WalEntry::<i64> {
+            layer_id: 1,
+            written_at: 7,
+            lens: "x".to_string(),
+            taus: vec![(vec![(0, 10)], 42)],
+        }
+    }
+
+    #[cfg(feature = "signing")]
+    fn write_signed_wal(dir: &Path, key_byte: u8) -> PathBuf {
+        let path = dir.join("signed.wal");
+        let mut wal = Wal::open_signed(&path, signing_key(key_byte)).unwrap();
+        wal.append_schema("CREATE x int").unwrap();
+        wal.append(&signed_entry()).unwrap();
+        wal.sync().unwrap();
+        path
+    }
+
+    #[cfg(feature = "signing")]
+    fn rewrite_lines(path: &Path, lines: &[String]) {
+        let mut text = String::new();
+        for line in lines {
+            text.push_str(line);
+            text.push('\n');
+        }
+        fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    #[cfg(feature = "signing")]
+    fn signed_wal_roundtrip_reopen_and_verify() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_signed_wal(dir.path(), 3);
+        let mut store: InMemory<i64> = InMemory::with_threshold(1024);
+        Wal::open_signed(&path, signing_key(3))
+            .unwrap()
+            .replay(&mut store)
+            .unwrap();
+        assert_eq!(store.at("x", 5), Some(42));
+        let mut store2: InMemory<i64> = InMemory::with_threshold(1024);
+        Wal::open_verifying(&path)
+            .unwrap()
+            .replay(&mut store2)
+            .unwrap();
+        assert_eq!(store2.at("x", 5), Some(42));
+        let wal = Wal::open_verifying(&path).unwrap();
+        assert_eq!(
+            wal.replay_schemas().unwrap(),
+            vec!["CREATE x int".to_string()]
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "signing")]
+    fn signed_wal_rejects_tampered_payload() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_signed_wal(dir.path(), 3);
+        let text = fs::read_to_string(&path).unwrap();
+        let tampered = text.replace("0:10:42", "0:10:43");
+        assert_ne!(tampered, text);
+        fs::write(&path, tampered).unwrap();
+        let mut store: InMemory<i64> = InMemory::new();
+        let err = Wal::open_verifying(&path)
+            .unwrap()
+            .replay(&mut store)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    #[cfg(feature = "signing")]
+    fn signed_wal_rejects_reorder_delete_and_unsigned_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_signed_wal(dir.path(), 3);
+        let mut wal = Wal::open_signed(&path, signing_key(3)).unwrap();
+        wal.append(&WalEntry::<i64> {
+            layer_id: 2,
+            written_at: 8,
+            lens: "x".to_string(),
+            taus: vec![(vec![(10, 20)], 43)],
+        })
+        .unwrap();
+        drop(wal);
+        let lines: Vec<String> = fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(lines.len(), 4, "genesis + schema + two entries");
+
+        // Reorder the two data entries.
+        let mut reordered = lines.clone();
+        reordered.swap(2, 3);
+        rewrite_lines(&path, &reordered);
+        let mut store: InMemory<i64> = InMemory::new();
+        assert!(
+            Wal::open_verifying(&path)
+                .unwrap()
+                .replay(&mut store)
+                .is_err()
+        );
+
+        // Delete the middle entry entirely.
+        let mut deleted = lines.clone();
+        deleted.remove(2);
+        rewrite_lines(&path, &deleted);
+        let mut store: InMemory<i64> = InMemory::new();
+        assert!(
+            Wal::open_verifying(&path)
+                .unwrap()
+                .replay(&mut store)
+                .is_err()
+        );
+
+        // Restored file: unsigned open must refuse loudly, not skip lines.
+        rewrite_lines(&path, &lines);
+        let mut store: InMemory<i64> = InMemory::new();
+        let err = Wal::open(&path).unwrap().replay(&mut store).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("signed WAL"), "error: {err}");
+    }
+
+    #[test]
+    #[cfg(feature = "signing")]
+    fn signed_wal_rejects_wrong_key_and_unsigned_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_signed_wal(dir.path(), 3);
+        let Err(err) = Wal::open_signed(&path, signing_key(4)) else {
+            panic!("wrong signing key must be rejected");
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        let plain = dir.path().join("plain.wal");
+        {
+            let mut wal = Wal::open(&plain).unwrap();
+            wal.append(&signed_entry()).unwrap();
+        }
+        let Err(err) = Wal::open_signed(&plain, signing_key(3)) else {
+            panic!("unsigned file must be rejected by signed open");
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let mut store: InMemory<i64> = InMemory::new();
+        assert!(
+            Wal::open_verifying(&plain)
+                .unwrap()
+                .replay(&mut store)
+                .is_err()
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "signing")]
+    fn signed_wal_torn_tail_truncated_on_writer_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_signed_wal(dir.path(), 6);
+        // Simulate a crash mid-append: partial record, no newline.
+        {
+            let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+            f.write_all(b"999 torn partial").unwrap();
+        }
+        let mut wal = Wal::open_signed(&path, signing_key(6)).unwrap();
+        wal.append(&WalEntry::<i64> {
+            layer_id: 2,
+            written_at: 9,
+            lens: "x".to_string(),
+            taus: vec![(vec![(10, 20)], 43)],
+        })
+        .unwrap();
+        drop(wal);
+        let mut store: InMemory<i64> = InMemory::with_threshold(1024);
+        Wal::open_verifying(&path)
+            .unwrap()
+            .replay(&mut store)
+            .unwrap();
+        assert_eq!(store.at("x", 5), Some(42));
+        assert_eq!(store.at("x", 15), Some(43));
+    }
+
+    #[test]
+    #[cfg(feature = "signing")]
+    fn signed_wal_rotation_and_readonly() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_signed_wal(dir.path(), 5);
+        {
+            let mut wal = Wal::open_signed(&path, signing_key(5)).unwrap();
+            let schemas = wal.raw_schema_lines().unwrap();
+            wal.rotate(&schemas, &[signed_entry()]).unwrap();
+            wal.sync().unwrap();
+        }
+        let mut store: InMemory<i64> = InMemory::with_threshold(1024);
+        Wal::open_verifying(&path)
+            .unwrap()
+            .replay(&mut store)
+            .unwrap();
+        assert_eq!(store.at("x", 5), Some(42));
+        let wal = Wal::open_verifying(&path).unwrap();
+        assert_eq!(
+            wal.replay_schemas().unwrap(),
+            vec!["CREATE x int".to_string()]
+        );
+
+        let mut ro = Wal::open_verifying(&path).unwrap();
+        let err = ro.append(&signed_entry()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
     }
 }

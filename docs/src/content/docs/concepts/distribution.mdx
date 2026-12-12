@@ -117,9 +117,11 @@ level merge will corrupt or lose lines.
 This design distributes over one filesystem. It does not replicate
 over a network.
 
-For several machines, replicate the directory with your storage layer.
-Open a replica on a copy only after a sync completes. Keep writers
-coordinated outside Tau while copies catch up. Snapshot backups with
+For several machines, copy the core WAL with your storage layer. Open
+a replica on a copy only after a sync completes. A signed copy (see
+[Trust](#trust)) verifies on open; a tampered or torn copy fails
+loudly instead of serving bad data. Keep writers coordinated outside
+Tau while copies catch up. Snapshot backups with
 `engine.backup(db, path)` produce a self-contained WAL you can move
 freely.
 
@@ -128,7 +130,64 @@ mechanism stays the local building block either way.
 
 ## Trust
 
-Anyone who can open the core WAL can write to it. File permissions
-are the trust boundary. There is no authentication or signing on WAL
-entries. Keep the core directory private to the processes that should
-write.
+Unsigned mode: anyone who can open the core WAL can write to it. File
+permissions are the trust boundary. Keep the core directory private
+to the processes that should write.
+
+### Signed mode
+
+The optional `signing` feature signs every WAL entry. Each entry
+carries two signatures over its payload plus the previous chain
+value: Ed25519, and ML-DSA-65 (FIPS 204, post-quantum). Both must
+verify. A SHA-256 hash chain covers schema lines and data lines in
+order, so edits, deletions and reordering all break verification.
+The filesystem stops being the trust boundary for integrity. A copy
+can travel over NFS, object storage, a sync folder or by hand, and
+the reader still detects tampering. The flock remains only as the
+local writer serialiser for processes that share one file.
+
+```python
+import tau
+
+signed = tau.Tau.open_wal_signed("core.wal")  # key at core.wal.signingkey
+replica = tau.Tau.open_wal_verifying("replica.wal")  # copied file, no key needed
+```
+
+```rust
+use libtau::{HybridSigningKey, Tau};
+
+let key = HybridSigningKey::load_from_file("core.wal.signingkey")?;
+let signed = Tau::open_wal_signed("core.wal", key)?;
+let replica = Tau::open_wal_verifying("replica.wal")?;
+```
+
+The Python calls exist when the wheel is built with the `signing`
+feature. The Rust calls exist when `libtau` is built with the
+`signing` feature. Default builds stay unsigned and dependency-free.
+
+Rules of signed mode:
+
+- Verification is hard failure. A bad signature, a broken chain or
+  a wrong signer stops the open. Replay never skips a signed line
+  silently.
+- Public keys live in the WAL genesis line. No key file and no
+  allowlist are needed on the reader side. The genesis key
+  fingerprint is the signer identity; compare it out of band when
+  the origin of a WAL matters. `Tau.generate_signing_key(path)`
+  returns it in Python.
+- Checkpoint rotation re-signs kept entries under the same key. The
+  new file starts with an anchor line that names the previous
+  file's final chain value. Archives keep the original signatures.
+- One signing key per WAL in this version. Processes that share a
+  WAL share the key file. Delegation to several writer keys is
+  future work; so are per-lens roles.
+- Signatures prove integrity and origin. They do not encrypt data.
+  A stolen key can sign. Guard the key file like a password.
+- Two diverged signed copies still cannot merge. The chain detects
+  a fork at the merge point; it does not resolve it.
+- The chain proves authenticity, not freshness. Replacing a WAL
+  with an older genuine copy rolls a replica back to that state.
+- Cost is real: about 3.4 KB of signature per entry, plus two
+  signature verifications per line on replay. Prefer signed mode
+  when the transport is untrusted or provenance matters; keep
+  unsigned mode for purely local high-volume writes.

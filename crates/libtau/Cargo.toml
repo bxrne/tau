@@ -20,9 +20,14 @@ path = "src/lib.rs"
 default = []
 # Compile the formal verification module (src/verus.rs) with its vstd dependency.
 verus = ["dep:vstd"]
+# Signed WAL entries: hybrid Ed25519 + ML-DSA-65 signatures (src/signing.rs).
+signing = ["dep:ed25519-dalek", "dep:ml-dsa", "dep:getrandom"]
 
 [dependencies]
 vstd = { version = "0.0.0-2026-12-06-0432", optional = true }
+ed25519-dalek = { version = "3", optional = true }
+ml-dsa = { version = "0.1", optional = true }
+getrandom = { version = "0.4", optional = true }
 
 [dev-dependencies]
 hegeltest.workspace = true

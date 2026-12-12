@@ -82,12 +82,16 @@ Tau is embedded. There is no server.
   engine at it. The rest are replicas. A sidecar flock serialises
   writers. Each engine replays the tail written by the others before
   it serves reads or writes. See
-  [Distribution](https://tau.bxrne.com/concepts/distribution/).
+  [Distribution](https://tau.bxrne.com/concepts/distribution/). The
+  optional `signing` feature adds hybrid Ed25519 and ML-DSA-65
+  signatures with a hash chain, so a copied WAL verifies anywhere
+  without trusting the transport.
 - **Disk** backend with SSTable runs and per-database WAL files under
   one directory.
 
-The Rust core is one crate with no runtime dependencies. `libtau` uses
-only the standard library. Python `tau` ships as the `taudb` wheel.
+The Rust core is one crate with no runtime dependencies by default.
+`libtau` uses only the standard library unless the `signing` feature
+is on. Python `tau` ships as the `taudb` wheel.
 
 ## Python
 

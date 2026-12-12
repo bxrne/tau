@@ -266,6 +266,16 @@ class Tau:
     @staticmethod
     def open_wal(path: str, compact_threshold: int = 8) -> Tau: ...
     @staticmethod
+    def open_wal_signed(
+        path: str, key_path: str | None = None, compact_threshold: int = 8
+    ) -> Tau: ...
+    @staticmethod
+    def open_wal_verifying(
+        path: str, compact_threshold: int = 8
+    ) -> Tau: ...
+    @staticmethod
+    def generate_signing_key(key_path: str) -> str: ...
+    @staticmethod
     def open_disk(
         dir: str,
         compact_threshold: int = 8,

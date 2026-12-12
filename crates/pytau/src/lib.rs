@@ -67,6 +67,18 @@ fn io_err(e: std::io::Error) -> PyErr {
     PyOSError::new_err(e.to_string())
 }
 
+/// Load a signing key file, generating and saving a fresh key when missing.
+#[cfg(feature = "signing")]
+fn load_or_generate_signing_key(
+    key_path: &std::path::Path,
+) -> PyResult<libtau::HybridSigningKey> {
+    if key_path.exists() {
+        libtau::HybridSigningKey::load_from_file(key_path).map_err(io_err)
+    } else {
+        libtau::HybridSigningKey::generate_key_file(key_path).map_err(io_err)
+    }
+}
+
 /// Resolve a dtype specification to a Tau [`Type`].
 ///
 /// Accepted forms: a [`PyDType`], the builtin types `int`, `float`, `str` and
@@ -1321,6 +1333,55 @@ impl PyTau {
         Ok(Self {
             inner: Arc::new(inner),
         })
+    }
+
+    /// Signed WAL-backed engine. Every entry carries a hybrid Ed25519 +
+    /// ML-DSA-65 signature chained to the WAL genesis key. The key file
+    /// defaults to `<path>.signingkey` beside the WAL; it is created with
+    /// owner-only permissions on first use and loaded afterwards.
+    #[cfg(feature = "signing")]
+    #[staticmethod]
+    #[pyo3(signature = (path, key_path = None, compact_threshold = libtau::COMPACT_THRESHOLD))]
+    fn open_wal_signed(
+        path: PathBuf,
+        key_path: Option<PathBuf>,
+        compact_threshold: usize,
+    ) -> PyResult<Self> {
+        let key_file =
+            key_path.unwrap_or_else(|| PathBuf::from(format!("{}.signingkey", path.display())));
+        let key = load_or_generate_signing_key(&key_file)?;
+        let inner =
+            Tau::open_wal_signed_threshold(path, key, compact_threshold).map_err(io_err)?;
+        Ok(Self {
+            inner: Arc::new(inner),
+        })
+    }
+
+    /// Read-only signed WAL-backed engine. Verification uses the genesis
+    /// key embedded in the WAL, so a copied file verifies anywhere. Writes
+    /// fail.
+    #[cfg(feature = "signing")]
+    #[staticmethod]
+    #[pyo3(signature = (path, compact_threshold = libtau::COMPACT_THRESHOLD))]
+    fn open_wal_verifying(path: PathBuf, compact_threshold: usize) -> PyResult<Self> {
+        let inner = Tau::open_wal_verifying_threshold(path, compact_threshold).map_err(io_err)?;
+        Ok(Self {
+            inner: Arc::new(inner),
+        })
+    }
+
+    /// Load the signing key at `key_path`, generating and saving it when
+    /// missing. Returns the key fingerprint (hex), the signer identity
+    /// other replicas can compare out of band.
+    #[cfg(feature = "signing")]
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "pyo3 argument extraction takes owned values"
+    )]
+    #[staticmethod]
+    fn generate_signing_key(key_path: PathBuf) -> PyResult<String> {
+        let key = load_or_generate_signing_key(&key_path)?;
+        Ok(key.fingerprint())
     }
 
     /// Disk-backed engine. Databases persist under `dir`.

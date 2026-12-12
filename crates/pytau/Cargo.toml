@@ -20,6 +20,8 @@ test = false
 
 [features]
 default = []
+# Signed WAL support (hybrid Ed25519 + ML-DSA-65). Off by default.
+signing = ["libtau/signing"]
 extension-module = ["pyo3/extension-module"]
 # Stable ABI wheels: one wheel per OS covers every CPython >= 3.10.
 abi3 = ["pyo3/abi3-py310"]

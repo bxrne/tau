@@ -247,6 +247,31 @@ impl DbState {
         let schema_ops = db.schema_stmts()?;
         Ok((Self::from_db(db, clock), schema_ops))
     }
+
+    #[cfg(feature = "signing")]
+    fn with_wal_signed(
+        path: impl AsRef<Path>,
+        key: crate::signing::HybridSigningKey,
+        compact_threshold: usize,
+        clock: Arc<Clock>,
+    ) -> io::Result<(Self, Vec<String>)> {
+        let store = InMemory::<Value>::with_threshold(compact_threshold);
+        let db = Database::open_signed(store, path, key)?;
+        let schema_ops = db.schema_stmts()?;
+        Ok((Self::from_db(db, clock), schema_ops))
+    }
+
+    #[cfg(feature = "signing")]
+    fn with_wal_verifying(
+        path: impl AsRef<Path>,
+        compact_threshold: usize,
+        clock: Arc<Clock>,
+    ) -> io::Result<(Self, Vec<String>)> {
+        let store = InMemory::<Value>::with_threshold(compact_threshold);
+        let db = Database::open_verifying(store, path)?;
+        let schema_ops = db.schema_stmts()?;
+        Ok((Self::from_db(db, clock), schema_ops))
+    }
 }
 
 /// Shared registry of named databases plus the active-database cursor.
@@ -745,6 +770,46 @@ impl DbService {
     pub(crate) fn open_wal_default(&self, path: impl AsRef<Path>) -> io::Result<()> {
         let (db_state, schema_ops) =
             DbState::with_wal(path, self.compact_threshold, self.clock.clone())?;
+        db_state.db.set_wal_fault_injector(self.faults.clone());
+        let db_arc = Arc::new(RwLock::new(db_state));
+        {
+            let mut reg = self
+                .registry
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            reg.databases.insert("default".to_string(), db_arc.clone());
+            reg.active = Some("default".to_string());
+        }
+        Self::defer_schema_ops(&db_arc, schema_ops);
+        Ok(())
+    }
+
+    #[cfg(feature = "signing")]
+    pub(crate) fn open_wal_signed_default(
+        &self,
+        path: impl AsRef<Path>,
+        key: crate::signing::HybridSigningKey,
+    ) -> io::Result<()> {
+        let (db_state, schema_ops) =
+            DbState::with_wal_signed(path, key, self.compact_threshold, self.clock.clone())?;
+        db_state.db.set_wal_fault_injector(self.faults.clone());
+        let db_arc = Arc::new(RwLock::new(db_state));
+        {
+            let mut reg = self
+                .registry
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            reg.databases.insert("default".to_string(), db_arc.clone());
+            reg.active = Some("default".to_string());
+        }
+        Self::defer_schema_ops(&db_arc, schema_ops);
+        Ok(())
+    }
+
+    #[cfg(feature = "signing")]
+    pub(crate) fn open_wal_verifying_default(&self, path: impl AsRef<Path>) -> io::Result<()> {
+        let (db_state, schema_ops) =
+            DbState::with_wal_verifying(path, self.compact_threshold, self.clock.clone())?;
         db_state.db.set_wal_fault_injector(self.faults.clone());
         let db_arc = Arc::new(RwLock::new(db_state));
         {
@@ -1461,6 +1526,12 @@ impl DbService {
             fs::remove_file(path)?;
         }
 
+        #[cfg(feature = "signing")]
+        let mut wal = match state.db.wal_signer_key() {
+            Some(key) => Wal::open_signed(path, (*key).clone())?,
+            None => Wal::open(path)?,
+        };
+        #[cfg(not(feature = "signing"))]
         let mut wal = Wal::open(path)?;
         for op in &schema_ops {
             wal.append_schema(op)?;
@@ -1491,6 +1562,13 @@ impl DbService {
             )));
         }
 
+        #[cfg(feature = "signing")]
+        let wal = if crate::services::store::wal::wal_file_is_signed(path)? {
+            Wal::open_verifying(path)?
+        } else {
+            Wal::open(path)?
+        };
+        #[cfg(not(feature = "signing"))]
         let wal = Wal::open(path)?;
         let mut store = InMemory::<Value>::with_threshold(self.compact_threshold);
         wal.replay(&mut store)?;

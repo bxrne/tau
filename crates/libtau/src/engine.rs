@@ -27,7 +27,7 @@ use crate::value::Value;
 pub struct Tau {
     clock: Arc<Clock>,
     faults: Arc<FaultInjector>,
-    db: DbService,
+    pub(crate) db: DbService,
     query: QueryService,
 }
 
