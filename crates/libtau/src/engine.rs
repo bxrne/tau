@@ -206,6 +206,11 @@ impl Tau {
     /// Begin a transaction. Subsequent lens mutations buffer until [`Tau::commit`]
     /// or [`Tau::rollback`].
     ///
+    /// Reads see only committed state while a transaction is open: buffered
+    /// mutations become visible at commit, transaction time included. A read
+    /// inside the transaction therefore never observes its own buffered
+    /// writes, via `at`, `at_as_of` or any other read path.
+    ///
     /// # Errors
     ///
     /// Returns [`ExecError::TransactionAlreadyActive`] when one is open.
@@ -325,10 +330,13 @@ impl Tau {
 
     /// Create a lazy derived lens computed on read from `expr`.
     ///
+    /// Derived lenses are 1-D: `expr` may only reference single-axis lenses.
+    ///
     /// # Errors
     ///
-    /// Returns [`ExecError::DuplicateLens`], [`ExecError::CycleDetected`] or
-    /// [`ExecError::UnknownLens`].
+    /// Returns [`ExecError::DuplicateLens`], [`ExecError::CycleDetected`],
+    /// [`ExecError::UnknownLens`] or [`ExecError::InvalidExpr`] when `expr`
+    /// references a multi-axis lens.
     pub fn derive<'a>(
         &'a self,
         name: &'a str,
@@ -350,10 +358,14 @@ impl Tau {
     /// (an expression error on the new data), the whole write is rejected
     /// with nothing written to the store or the WAL.
     ///
+    /// Materialised lenses are 1-D: `expr` may only reference single-axis
+    /// lenses.
+    ///
     /// # Errors
     ///
-    /// Returns [`ExecError::DuplicateLens`], [`ExecError::CycleDetected`] or
-    /// [`ExecError::UnknownLens`].
+    /// Returns [`ExecError::DuplicateLens`], [`ExecError::CycleDetected`],
+    /// [`ExecError::UnknownLens`] or [`ExecError::InvalidExpr`] when `expr`
+    /// references a multi-axis lens.
     pub fn xderive<'a>(
         &'a self,
         name: &'a str,
@@ -471,14 +483,25 @@ impl<'a> Lens<'a> {
 
     /// Point lookup at valid time `t` as of transaction time `as_of`.
     ///
+    /// Works for base, materialised and lazy derived lenses. A derived
+    /// expression evaluates against leaf data as it stood at `as_of`; the
+    /// expression definition itself is the current one, since definitions
+    /// cannot be replaced. Multi-axis lenses use [`Lens::at_nd`] with
+    /// `as_of` instead. TTL is not applied at any level: a pinned lookup is
+    /// a bitemporal query.
+    ///
     /// # Errors
     ///
-    /// Returns [`ExecError::UnknownLens`] for an unknown name.
+    /// Returns [`ExecError::UnknownLens`] for an unknown name and
+    /// [`ExecError::InvalidExpr`] for a multi-axis lens.
     pub fn at_as_of(&self, t: Timestamp, as_of: i64) -> Result<Option<Value>, ExecError> {
         self.engine.query.at_as_of(self.name, t, as_of)
     }
 
     /// Point lookup pinned to one layer id.
+    ///
+    /// Only base and materialised lenses have layers; a lazy derived lens
+    /// is rejected. TTL applies as in [`Lens::at`].
     ///
     /// # Errors
     ///
@@ -487,7 +510,25 @@ impl<'a> Lens<'a> {
         self.engine.query.at_layer(self.name, t, layer_id)
     }
 
+    /// N-dimensional point lookup pinned to one layer id.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError::UnknownLens`] or [`ExecError::InvalidExpr`].
+    pub fn at_layer_nd(
+        &self,
+        coords: &[Timestamp],
+        layer_id: u64,
+    ) -> Result<Option<Value>, ExecError> {
+        self.engine.query.at_layer_nd(self.name, coords, layer_id)
+    }
+
     /// N-dimensional point lookup.
+    ///
+    /// With `as_of` set, the lookup is pinned to that transaction time and
+    /// TTL is not applied; with `as_of` unset, TTL applies to the axis-0
+    /// coordinate. Lazy derived lenses are 1-D and answer through
+    /// `at_nd(&[t], as_of)` as they do through [`Lens::at_as_of`].
     ///
     /// # Errors
     ///
@@ -511,10 +552,14 @@ impl<'a> Lens<'a> {
             filter: None,
             limit: None,
             offset: None,
+            as_of: None,
         }
     }
 
     /// N-dimensional range scan.
+    ///
+    /// With `as_of` set, the scan resolves as of that transaction time and
+    /// TTL is not applied; with `as_of` unset, TTL clamps the axis-0 window.
     ///
     /// # Errors
     ///
@@ -524,11 +569,17 @@ impl<'a> Lens<'a> {
         start: Timestamp,
         end: Timestamp,
         fixed: &[Timestamp],
+        as_of: Option<i64>,
     ) -> Result<Vec<(Timestamp, Timestamp, Value)>, ExecError> {
-        self.engine.query.range_nd(self.name, start, end, fixed)
+        self.engine
+            .query
+            .range_nd(self.name, start, end, fixed, as_of)
     }
 
     /// Aggregate over `[start, end)`.
+    ///
+    /// With `as_of` set, the aggregate resolves as of that transaction time
+    /// and TTL is not applied; with `as_of` unset, TTL clamps the window.
     ///
     /// # Errors
     ///
@@ -538,8 +589,9 @@ impl<'a> Lens<'a> {
         start: Timestamp,
         end: Timestamp,
         func: AggFunc,
+        as_of: Option<i64>,
     ) -> Result<Option<Value>, ExecError> {
-        self.engine.query.reduce(self.name, start, end, func)
+        self.engine.query.reduce(self.name, start, end, func, as_of)
     }
 
     /// Minimum value over `[start, end)`.
@@ -547,8 +599,13 @@ impl<'a> Lens<'a> {
     /// # Errors
     ///
     /// Returns [`ExecError::InvalidRange`] or [`ExecError::UnknownLens`].
-    pub fn min(&self, start: Timestamp, end: Timestamp) -> Result<Option<Value>, ExecError> {
-        self.reduce(start, end, AggFunc::Min)
+    pub fn min(
+        &self,
+        start: Timestamp,
+        end: Timestamp,
+        as_of: Option<i64>,
+    ) -> Result<Option<Value>, ExecError> {
+        self.reduce(start, end, AggFunc::Min, as_of)
     }
 
     /// Maximum value over `[start, end)`.
@@ -556,8 +613,13 @@ impl<'a> Lens<'a> {
     /// # Errors
     ///
     /// Returns [`ExecError::InvalidRange`] or [`ExecError::UnknownLens`].
-    pub fn max(&self, start: Timestamp, end: Timestamp) -> Result<Option<Value>, ExecError> {
-        self.reduce(start, end, AggFunc::Max)
+    pub fn max(
+        &self,
+        start: Timestamp,
+        end: Timestamp,
+        as_of: Option<i64>,
+    ) -> Result<Option<Value>, ExecError> {
+        self.reduce(start, end, AggFunc::Max, as_of)
     }
 
     /// Time-weighted mean over `[start, end)`.
@@ -565,8 +627,13 @@ impl<'a> Lens<'a> {
     /// # Errors
     ///
     /// Returns [`ExecError::InvalidRange`] or [`ExecError::UnknownLens`].
-    pub fn avg(&self, start: Timestamp, end: Timestamp) -> Result<Option<Value>, ExecError> {
-        self.reduce(start, end, AggFunc::Avg)
+    pub fn avg(
+        &self,
+        start: Timestamp,
+        end: Timestamp,
+        as_of: Option<i64>,
+    ) -> Result<Option<Value>, ExecError> {
+        self.reduce(start, end, AggFunc::Avg, as_of)
     }
 
     /// Sum of values over `[start, end)`.
@@ -574,8 +641,13 @@ impl<'a> Lens<'a> {
     /// # Errors
     ///
     /// Returns [`ExecError::InvalidRange`] or [`ExecError::UnknownLens`].
-    pub fn sum(&self, start: Timestamp, end: Timestamp) -> Result<Option<Value>, ExecError> {
-        self.reduce(start, end, AggFunc::Sum)
+    pub fn sum(
+        &self,
+        start: Timestamp,
+        end: Timestamp,
+        as_of: Option<i64>,
+    ) -> Result<Option<Value>, ExecError> {
+        self.reduce(start, end, AggFunc::Sum, as_of)
     }
 
     /// Number of segments over `[start, end)`.
@@ -583,11 +655,19 @@ impl<'a> Lens<'a> {
     /// # Errors
     ///
     /// Returns [`ExecError::InvalidRange`] or [`ExecError::UnknownLens`].
-    pub fn count(&self, start: Timestamp, end: Timestamp) -> Result<Option<Value>, ExecError> {
-        self.reduce(start, end, AggFunc::Count)
+    pub fn count(
+        &self,
+        start: Timestamp,
+        end: Timestamp,
+        as_of: Option<i64>,
+    ) -> Result<Option<Value>, ExecError> {
+        self.reduce(start, end, AggFunc::Count, as_of)
     }
 
     /// Layer history, optionally filtered to layers overlapping `range`.
+    ///
+    /// Only base and materialised lenses have layers; a lazy derived lens
+    /// is rejected with [`ExecError::InvalidExpr`]. TTL never applies.
     ///
     /// # Errors
     ///
@@ -667,6 +747,10 @@ impl<'a> Lens<'a> {
 
     /// Set the time-to-live of this lens.
     ///
+    /// TTL is keyed to the axis-0 (valid time) coordinate, so it applies to
+    /// ND lenses as it does to 1-D lenses. Live reads hide valid times
+    /// before the cutoff; pinned (`as_of`) reads and `history` ignore it.
+    ///
     /// # Errors
     ///
     /// Returns [`ExecError::UnknownLens`] for an unknown name.
@@ -736,6 +820,7 @@ pub struct RangeQuery<'a> {
     filter: Option<Expr>,
     limit: Option<usize>,
     offset: Option<usize>,
+    as_of: Option<i64>,
 }
 
 impl RangeQuery<'_> {
@@ -760,6 +845,16 @@ impl RangeQuery<'_> {
         self
     }
 
+    /// Pin the scan to transaction time `as_of`.
+    ///
+    /// The whole scan, filter included, resolves against the state as of
+    /// `as_of` and TTL does not apply.
+    #[must_use]
+    pub const fn as_of(mut self, as_of: i64) -> Self {
+        self.as_of = Some(as_of);
+        self
+    }
+
     /// Execute the range scan and collect `(start, end, value)` segments.
     ///
     /// # Errors
@@ -770,9 +865,12 @@ impl RangeQuery<'_> {
             self.lens,
             self.start,
             self.end,
-            self.filter.as_ref(),
-            self.limit,
-            self.offset,
+            crate::services::query::RangeParams {
+                filter: self.filter.as_ref(),
+                limit: self.limit,
+                offset: self.offset,
+                as_of: self.as_of,
+            },
         )
     }
 }

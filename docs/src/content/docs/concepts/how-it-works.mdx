@@ -115,9 +115,15 @@ For multi-axis lenses the sweep does not apply because it ignores the filter axe
 
 Generations are never merged. That is what keeps `at_as_of` and `history` exact. If every append shares one generation, compaction still collapses the stack to one layer.
 
+## Transaction-time pins
+
+An `as_of` pin threads through the whole evaluation, not just the outermost lens. Leaf reads resolve newest-wins over layers with `written_at <= as_of`; derived expressions, rolling aggregates and range filters evaluate against those pinned leaves. Range scans may collect bounds from all layers, because adjacent equal segments merge; the extra bounds from post-pin corrections split segments and merge straight back. Aggregates instead collect bounds only from pinned layers. A superset bound would split one segment into two and corrupt `count_over`, even though every value still resolves correctly.
+
+Pinned reads bypass TTL at every level. Live reads apply the cutoff of the queried lens, of every intermediate derived lens in the chain and of every leaf. TTL keys to the axis-0 (valid time) coordinate, so ND lenses carry TTL on valid time exactly like 1-D lenses.
+
 ## Transactions
 
-`begin` buffers mutations in the db service. `commit` replays each buffered operation against the database that was active when it was buffered. `rollback` discards the buffer. Nesting is not supported. Readers see only the pre-transaction state until the commit.
+`begin` buffers mutations in the db service. `commit` replays each buffered operation against the database that was active when it was buffered. `rollback` discards the buffer. Nesting is not supported. Readers see only the pre-transaction state until the commit; a buffered write receives its transaction time when the commit applies it, so pinned reads inside a transaction never observe buffered writes.
 
 ## Design decisions
 

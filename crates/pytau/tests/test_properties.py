@@ -212,6 +212,127 @@ def test_at_still_accepts_each_argument_alone():
     engine.set_fixed_clock_ms(None)
 
 
+def test_derived_and_materialised_at_as_of():
+    engine = tau.Tau()
+    src = engine.create_lens("src", float)
+    engine.set_fixed_clock_ms(1_000)
+    src.append(0, 100, 10.0)
+    lazy = engine.derive("lazy", src.expr() * 2.0)
+    eager = engine.xderive("eager", src.expr() * 2.0, range=(0, 100))
+    engine.set_fixed_clock_ms(2_000)
+    src.append(0, 100, 20.0)
+
+    assert src.at(50) == 20.0
+    assert lazy.at(50) == 40.0
+    assert eager.at(50) == 40.0
+    assert lazy.at(50, as_of=1_500) == 20.0
+    assert eager.at(50, as_of=1_500) == 20.0
+    assert lazy.at(50, as_of=500) is None
+    assert eager.at(50, as_of=500) is None
+    engine.set_fixed_clock_ms(None)
+
+
+def test_derived_rolling_count_as_of():
+    engine = tau.Tau()
+    src = engine.create_lens("src", int)
+    engine.set_fixed_clock_ms(1_000)
+    src.append_batch([(0, 50, 1), (50, 100, 3)])
+    cnt = engine.derive("cnt", src.count_over(-100, 0))
+    engine.set_fixed_clock_ms(2_000)
+    src.append(60, 70, 9)
+
+    assert cnt.at(100) == 4
+    assert cnt.at(100, as_of=1_500) == 2
+    engine.set_fixed_clock_ms(None)
+
+
+def test_range_and_reduce_as_of():
+    engine = tau.Tau()
+    src = engine.create_lens("src", int)
+    engine.set_fixed_clock_ms(1_000)
+    src.append_batch([(0, 50, 1), (50, 100, 3)])
+    triple = engine.derive("triple", src.expr() * 3)
+    engine.set_fixed_clock_ms(2_000)
+    src.append(50, 100, 10)
+
+    assert src.range(0, 100, as_of=1_500) == [(0, 50, 1), (50, 100, 3)]
+    assert src.range(0, 100) == [(0, 50, 1), (50, 100, 10)]
+    assert triple.range(0, 100, as_of=1_500) == [(0, 50, 3), (50, 100, 9)]
+    assert triple.range(0, 100, where=src.expr() > 2, as_of=1_500) == [(50, 100, 9)]
+    assert src.sum(0, 100, as_of=1_500) == 4
+    assert src.max(0, 100, as_of=1_500) == 3
+    assert src.reduce(0, 100, "sum", as_of=1_500) == 4
+    xs, ys = src.to_step(0, 100, as_of=1_500)
+    assert xs == [0, 50, 50, 100]
+    assert ys == [1, 1, 3, 3]
+    engine.set_fixed_clock_ms(None)
+
+
+def test_at_nd_ttl_pin_consistency():
+    engine = tau.Tau()
+    engine.set_fixed_clock_ms(2_000_000)
+    lens = engine.create_lens("x", int)
+    lens.append(0, 100, 1)
+    lens.set_ttl(10)
+
+    assert lens.at(50) is None
+    assert lens.at_nd([50]) is None
+    assert lens.at(50, as_of=3_000_000) == 1
+    assert lens.at_nd([50], as_of=3_000_000) == 1
+    assert lens.range(0, 100) == []
+    assert lens.range(0, 100, as_of=3_000_000) == [(0, 100, 1)]
+    engine.set_fixed_clock_ms(None)
+
+
+def test_nd_ttl_and_range_nd_as_of():
+    engine = tau.Tau()
+    engine.set_fixed_clock_ms(1_000)
+    grid = engine.create_lens_nd("grid", int, ["time", "device"])
+    grid.append_nd([([(0, 10), (0, 1)], 5)])
+    engine.set_fixed_clock_ms(100_000)
+    grid.set_ttl(10)
+
+    assert grid.at_nd([5, 0]) is None
+    assert grid.at_nd([5, 0], as_of=50_000) == 5
+    assert grid.range_nd(0, 10, [0]) == []
+    assert grid.range_nd(0, 10, [0], as_of=50_000) == [(0, 10, 5)]
+    assert len(grid.history()) == 1
+    engine.set_fixed_clock_ms(None)
+
+
+def test_history_rejects_lazy_derived():
+    engine = tau.Tau()
+    src = engine.create_lens("src", int)
+    src.append(0, 100, 1)
+    lazy = engine.derive("lazy", src.expr() * 2)
+    eager = engine.xderive("eager", src.expr() * 2, range=(0, 100))
+
+    with pytest.raises(tau.TauError, match="history"):
+        lazy.history()
+    assert len(eager.history()) == 1
+    assert len(src.history()) == 1
+
+
+def test_at_nd_layer_id():
+    engine = tau.Tau()
+    engine.set_fixed_clock_ms(1_000)
+    grid = engine.create_lens_nd("grid", int, ["time", "device"])
+    grid.append_nd([([(0, 10), (0, 1)], 1)])
+    engine.set_fixed_clock_ms(2_000)
+    grid.append_nd([([(0, 10), (0, 1)], 2)])
+    ids = [info.id for info in grid.history()]
+
+    assert grid.at_nd([5, 0], layer_id=ids[0]) == 1
+    assert grid.at_nd([5, 0], layer_id=ids[1]) == 2
+    with pytest.raises(TypeError, match="mutually exclusive"):
+        grid.at_nd([5, 0], as_of=1_500, layer_id=ids[0])
+
+    lens = engine.create_lens("x", int)
+    lens.append(0, 100, 7)
+    assert lens.at_nd([50], layer_id=lens.history()[0].id) == 7
+    engine.set_fixed_clock_ms(None)
+
+
 def test_lens_binds_to_its_creation_database():
     """A lens keeps operating on its creation database after use_database."""
     engine = tau.Tau()

@@ -691,19 +691,47 @@ impl PyLens {
     }
 
     /// N-dimensional point lookup.
-    #[pyo3(signature = (coords, *, as_of = None))]
-    fn at_nd(&self, py: Python<'_>, coords: Vec<i64>, as_of: Option<i64>) -> PyResult<Py<PyAny>> {
+    ///
+    /// `as_of` and `layer_id` are mutually exclusive; passing both raises
+    /// `TypeError`.
+    #[pyo3(signature = (coords, *, as_of = None, layer_id = None))]
+    fn at_nd(
+        &self,
+        py: Python<'_>,
+        coords: Vec<i64>,
+        as_of: Option<i64>,
+        layer_id: Option<u64>,
+    ) -> PyResult<Py<PyAny>> {
+        if let (Some(a), Some(id)) = (as_of, layer_id) {
+            return Err(PyTypeError::new_err(format!(
+                "at_nd() arguments as_of and layer_id are mutually exclusive, \
+                 but got as_of={a} with layer_id={id}"
+            )));
+        }
         let engine = Arc::clone(&self.engine);
         let db = self.db.clone();
         let name = self.name.clone();
         let v = py
-            .detach(move || run_bound(&engine, db.as_deref(), &name, |l| l.at_nd(&coords, as_of)))
+            .detach(move || {
+                run_bound(&engine, db.as_deref(), &name, |l| match (as_of, layer_id) {
+                    (Some(a), _) => l.at_nd(&coords, Some(a)),
+                    (_, Some(id)) => l.at_layer_nd(&coords, id),
+                    _ => l.at_nd(&coords, None),
+                })
+            })
             .map_err(exec_err)?;
         Ok(value_to_py(py, v.as_ref()))
     }
 
     /// Range scan over `[start, end)`.
-    #[pyo3(signature = (start, end, *, r#where = None, limit = None, offset = None))]
+    ///
+    /// `as_of` pins the scan, filter included, to a transaction time and
+    /// bypasses TTL.
+    #[pyo3(signature = (start, end, *, r#where = None, limit = None, offset = None, as_of = None))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the signature mirrors the Python range() keyword arguments"
+    )]
     fn range(
         &self,
         py: Python<'_>,
@@ -712,6 +740,7 @@ impl PyLens {
         r#where: Option<&Bound<'_, PyAny>>,
         limit: Option<usize>,
         offset: Option<usize>,
+        as_of: Option<i64>,
     ) -> PyResult<Py<PyAny>> {
         let filter = r#where.map(to_expr).transpose()?;
         let engine = Arc::clone(&self.engine);
@@ -730,6 +759,9 @@ impl PyLens {
                     if let Some(n) = offset {
                         query = query.offset(n);
                     }
+                    if let Some(a) = as_of {
+                        query = query.as_of(a);
+                    }
                     query.collect()
                 })
             })
@@ -743,14 +775,15 @@ impl PyLens {
     /// dtype is inferred from the non-null values: `<f8`, `<i8`, `?` or
     /// object. Empty and all-null exports use object. Bounds default to the
     /// full time axis. Numpy is imported lazily on first use.
-    #[pyo3(signature = (start = None, end = None))]
+    #[pyo3(signature = (start = None, end = None, *, as_of = None))]
     fn to_numpy(
         &self,
         py: Python<'_>,
         start: Option<i64>,
         end: Option<i64>,
+        as_of: Option<i64>,
     ) -> PyResult<Py<PyAny>> {
-        let segs = self.collect_range(py, start, end)?;
+        let segs = self.collect_range(py, start, end, as_of)?;
         let value_dtype = numpy_value_dtype(&segs);
         let rows = segments_to_py(py, segs)?;
         let np = PyModule::import(py, "numpy")?;
@@ -767,14 +800,15 @@ impl PyLens {
     /// columns. Bounds default to the full time axis.
     ///
     /// Pandas is imported lazily on first use.
-    #[pyo3(signature = (start = None, end = None))]
+    #[pyo3(signature = (start = None, end = None, *, as_of = None))]
     fn to_frame(
         &self,
         py: Python<'_>,
         start: Option<i64>,
         end: Option<i64>,
+        as_of: Option<i64>,
     ) -> PyResult<Py<PyAny>> {
-        let segs = self.collect_range(py, start, end)?;
+        let segs = self.collect_range(py, start, end, as_of)?;
         let pd = PyModule::import(py, "pandas")?;
         let starts = PyList::new(py, segs.iter().map(|(s, _, _)| *s))?;
         let ends = PyList::new(py, segs.iter().map(|(_, e, _)| *e))?;
@@ -796,14 +830,15 @@ impl PyLens {
     /// Each segment contributes its start and end; a gap between segments adds
     /// one NaN so the line breaks instead of interpolating. No plotting or
     /// array library is imported.
-    #[pyo3(signature = (start = None, end = None))]
+    #[pyo3(signature = (start = None, end = None, *, as_of = None))]
     fn to_step(
         &self,
         py: Python<'_>,
         start: Option<i64>,
         end: Option<i64>,
+        as_of: Option<i64>,
     ) -> PyResult<(Py<PyList>, Py<PyList>)> {
-        let segs = self.collect_range(py, start, end)?;
+        let segs = self.collect_range(py, start, end, as_of)?;
         let xs = PyList::empty(py);
         let ys = PyList::empty(py);
         let mut prev_end: Option<i64> = None;
@@ -825,12 +860,14 @@ impl PyLens {
     }
 
     /// N-dimensional range scan with the remaining axes fixed.
+    #[pyo3(signature = (start, end, fixed, *, as_of = None))]
     fn range_nd(
         &self,
         py: Python<'_>,
         start: i64,
         end: i64,
         fixed: Vec<i64>,
+        as_of: Option<i64>,
     ) -> PyResult<Py<PyAny>> {
         let engine = Arc::clone(&self.engine);
         let db = self.db.clone();
@@ -838,7 +875,7 @@ impl PyLens {
         let segs = py
             .detach(move || {
                 run_bound(&engine, db.as_deref(), &name, |l| {
-                    l.range_nd(start, end, &fixed)
+                    l.range_nd(start, end, &fixed, as_of)
                 })
             })
             .map_err(exec_err)?;
@@ -846,68 +883,95 @@ impl PyLens {
     }
 
     /// Aggregate over `[start, end)`.
-    fn reduce(&self, py: Python<'_>, start: i64, end: i64, func: &str) -> PyResult<Py<PyAny>> {
+    #[pyo3(signature = (start, end, func, *, as_of = None))]
+    fn reduce(
+        &self,
+        py: Python<'_>,
+        start: i64,
+        end: i64,
+        func: &str,
+        as_of: Option<i64>,
+    ) -> PyResult<Py<PyAny>> {
         let agg = parse_agg(func)?;
         let engine = Arc::clone(&self.engine);
         let db = self.db.clone();
         let name = self.name.clone();
         let v = py
-            .detach(move || run_bound(&engine, db.as_deref(), &name, |l| l.reduce(start, end, agg)))
+            .detach(move || {
+                run_bound(&engine, db.as_deref(), &name, |l| {
+                    l.reduce(start, end, agg, as_of)
+                })
+            })
             .map_err(exec_err)?;
         Ok(value_to_py(py, v.as_ref()))
     }
 
     /// Minimum over `[start, end)`.
-    fn min(&self, py: Python<'_>, start: i64, end: i64) -> PyResult<Py<PyAny>> {
+    #[pyo3(signature = (start, end, *, as_of = None))]
+    fn min(&self, py: Python<'_>, start: i64, end: i64, as_of: Option<i64>) -> PyResult<Py<PyAny>> {
         let engine = Arc::clone(&self.engine);
         let db = self.db.clone();
         let name = self.name.clone();
         let v = py
-            .detach(move || run_bound(&engine, db.as_deref(), &name, |l| l.min(start, end)))
+            .detach(move || run_bound(&engine, db.as_deref(), &name, |l| l.min(start, end, as_of)))
             .map_err(exec_err)?;
         Ok(value_to_py(py, v.as_ref()))
     }
 
     /// Maximum over `[start, end)`.
-    fn max(&self, py: Python<'_>, start: i64, end: i64) -> PyResult<Py<PyAny>> {
+    #[pyo3(signature = (start, end, *, as_of = None))]
+    fn max(&self, py: Python<'_>, start: i64, end: i64, as_of: Option<i64>) -> PyResult<Py<PyAny>> {
         let engine = Arc::clone(&self.engine);
         let db = self.db.clone();
         let name = self.name.clone();
         let v = py
-            .detach(move || run_bound(&engine, db.as_deref(), &name, |l| l.max(start, end)))
+            .detach(move || run_bound(&engine, db.as_deref(), &name, |l| l.max(start, end, as_of)))
             .map_err(exec_err)?;
         Ok(value_to_py(py, v.as_ref()))
     }
 
     /// Time-weighted mean over `[start, end)`.
-    fn avg(&self, py: Python<'_>, start: i64, end: i64) -> PyResult<Py<PyAny>> {
+    #[pyo3(signature = (start, end, *, as_of = None))]
+    fn avg(&self, py: Python<'_>, start: i64, end: i64, as_of: Option<i64>) -> PyResult<Py<PyAny>> {
         let engine = Arc::clone(&self.engine);
         let db = self.db.clone();
         let name = self.name.clone();
         let v = py
-            .detach(move || run_bound(&engine, db.as_deref(), &name, |l| l.avg(start, end)))
+            .detach(move || run_bound(&engine, db.as_deref(), &name, |l| l.avg(start, end, as_of)))
             .map_err(exec_err)?;
         Ok(value_to_py(py, v.as_ref()))
     }
 
     /// Sum over `[start, end)`.
-    fn sum(&self, py: Python<'_>, start: i64, end: i64) -> PyResult<Py<PyAny>> {
+    #[pyo3(signature = (start, end, *, as_of = None))]
+    fn sum(&self, py: Python<'_>, start: i64, end: i64, as_of: Option<i64>) -> PyResult<Py<PyAny>> {
         let engine = Arc::clone(&self.engine);
         let db = self.db.clone();
         let name = self.name.clone();
         let v = py
-            .detach(move || run_bound(&engine, db.as_deref(), &name, |l| l.sum(start, end)))
+            .detach(move || run_bound(&engine, db.as_deref(), &name, |l| l.sum(start, end, as_of)))
             .map_err(exec_err)?;
         Ok(value_to_py(py, v.as_ref()))
     }
 
     /// Number of segments over `[start, end)`.
-    fn count(&self, py: Python<'_>, start: i64, end: i64) -> PyResult<Py<PyAny>> {
+    #[pyo3(signature = (start, end, *, as_of = None))]
+    fn count(
+        &self,
+        py: Python<'_>,
+        start: i64,
+        end: i64,
+        as_of: Option<i64>,
+    ) -> PyResult<Py<PyAny>> {
         let engine = Arc::clone(&self.engine);
         let db = self.db.clone();
         let name = self.name.clone();
         let v = py
-            .detach(move || run_bound(&engine, db.as_deref(), &name, |l| l.count(start, end)))
+            .detach(move || {
+                run_bound(&engine, db.as_deref(), &name, |l| {
+                    l.count(start, end, as_of)
+                })
+            })
             .map_err(exec_err)?;
         Ok(value_to_py(py, v.as_ref()))
     }
@@ -948,6 +1012,9 @@ impl PyLens {
     }
 
     /// Layer history, optionally filtered to layers overlapping `range`.
+    ///
+    /// Only base and materialised lenses have layers; calling this on a
+    /// lazy derived lens raises `TauError`.
     #[pyo3(signature = (range = None))]
     fn history(&self, py: Python<'_>, range: Option<(i64, i64)>) -> PyResult<Py<PyAny>> {
         let engine = Arc::clone(&self.engine);
@@ -1005,6 +1072,7 @@ impl PyLens {
         py: Python<'_>,
         start: Option<i64>,
         end: Option<i64>,
+        as_of: Option<i64>,
     ) -> PyResult<Vec<(i64, i64, Value)>> {
         let start = start.unwrap_or(i64::MIN);
         let end = end.unwrap_or(i64::MAX);
@@ -1013,7 +1081,11 @@ impl PyLens {
         let name = self.name.clone();
         py.detach(move || {
             run_bound(&engine, db.as_deref(), &name, |l| {
-                l.range(start, end).collect()
+                let mut query = l.range(start, end);
+                if let Some(a) = as_of {
+                    query = query.as_of(a);
+                }
+                query.collect()
             })
         })
         .map_err(exec_err)

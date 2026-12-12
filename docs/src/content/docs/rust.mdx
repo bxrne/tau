@@ -59,7 +59,7 @@ let m = engine.xderive("m", temp.expr() * 2.0, Some((0, 100)))?;          // mat
 let same = engine.lens("temp");                                            // borrow by name
 ```
 
-`derive` and `xderive` take an `Option<(start, end)>` range. For `xderive`, the range bounds the materialisation. Cycles are rejected at creation time.
+`derive` and `xderive` take an `Option<(start, end)>` range. For `xderive`, the range bounds the materialisation. Cycles are rejected at creation time. Derived lenses are 1-D: an expression may only reference single-axis lenses, and creation fails with `ExecError::InvalidExpr` otherwise.
 
 :::caution
 Only a base lens accepts a write. A write through a materialised lens fails with `ExecError::MaterialisedLens`. A write through a lazy derived lens fails with `ExecError::UnknownLens`.
@@ -89,13 +89,16 @@ let past = temp.at_as_of(1800, 1_700_000_000_000)?;
 let pinned = temp.at_layer(1800, 1)?;           // one layer, by id
 let seg = temp.range(0, 3600).collect()?;       // Vec<(start, end, Value)>
 let hot = temp.range(0, 3600).filter(temp.expr() > 18.0).limit(10).collect()?;
-let avg = temp.avg(0, 3600)?;                   // min, max, avg, sum, count
+let then = temp.range(0, 3600).as_of(1_700_000_000_000).collect()?;
+let avg = temp.avg(0, 3600, None)?;             // min, max, avg, sum, count
 let hist = temp.history(None)?;                 // Vec<LayerInfo>
 ```
 
-`range` returns a builder: `.filter(expr)`, `.limit(n)`, `.offset(n)` and `.collect()`. Aggregates return `Option<Value>`: `None` for an empty window. `avg` is time-weighted.
+`range` returns a builder: `.filter(expr)`, `.limit(n)`, `.offset(n)`, `.as_of(ts)` and `.collect()`. Aggregates return `Option<Value>`: `None` for an empty window. `avg` is time-weighted. `reduce`, `min`, `max`, `avg`, `sum` and `count` each take a trailing `as_of: Option<i64>`.
 
-Multi-dimensional reads: `at_nd(&[t, x], as_of)` takes one coordinate per axis, with `as_of` an `Option<i64>`. `range_nd(start, end, fixed)` sweeps valid time with the other axes fixed.
+Every read accepts a pin. `at_as_of` works on base, materialised and lazy derived lenses; a derived expression evaluates against leaf data as of the pin. `at_layer` and `history` need stored layers, so they reject lazy derived lenses. Pinned reads bypass TTL at every level; live reads apply it, including through derived chains and on axis 0 for ND lenses. See [Overview](/concepts/overview/) for the full support matrix.
+
+Multi-dimensional reads: `at_nd(&[t, x], as_of)` takes one coordinate per axis, with `as_of` an `Option<i64>`. `at_layer_nd(&[t, x], id)` pins one ND layer. `range_nd(start, end, fixed, as_of)` sweeps valid time with the other axes fixed.
 
 `LayerInfo` has `id`, `written_at`, `min_start`, `max_end` and `tau_count`.
 
@@ -132,7 +135,7 @@ engine.transaction(|_| {
 })?;
 ```
 
-The closure commits on `Ok` and rolls back on `Err`. The buffer is validated as a whole before anything applies. `begin`, `commit`, `rollback` and `is_in_transaction` are also available directly. Nesting is rejected.
+The closure commits on `Ok` and rolls back on `Err`. The buffer is validated as a whole before anything applies. `begin`, `commit`, `rollback` and `is_in_transaction` are also available directly. Nesting is rejected. Reads inside a transaction see only committed state; buffered writes receive their transaction time at commit.
 
 :::note
 A WAL I/O failure part-way through the apply phase can leave a partial commit. That surfaces as `ExecError::CommitIncomplete` and its message states which operations already applied.

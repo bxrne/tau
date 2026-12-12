@@ -571,31 +571,14 @@ fn validate_lens_op(state: &DbState, ov: &mut TxnOverlay, op: &LensOp) -> Result
             ov.dropped.insert(name.clone());
             ov.created.remove(name);
         }
-        LensOp::SetTtl { name, .. } | LensOp::UnsetTtl { name } => {
-            if !ov.lens_exists(state, name) {
-                return Err(ExecError::UnknownLens(name.into()));
-            }
-            overlay_ensure_single_axis(state, ov, name, "ttl")?;
-        }
-        LensOp::SetCompact { name, .. } | LensOp::UnsetCompact { name } => {
+        LensOp::SetTtl { name, .. }
+        | LensOp::UnsetTtl { name }
+        | LensOp::SetCompact { name, .. }
+        | LensOp::UnsetCompact { name } => {
             if !ov.lens_exists(state, name) {
                 return Err(ExecError::UnknownLens(name.into()));
             }
         }
-    }
-    Ok(())
-}
-
-fn overlay_ensure_single_axis(
-    state: &DbState,
-    ov: &TxnOverlay,
-    name: &str,
-    op_kind: &str,
-) -> Result<(), ExecError> {
-    if let Some(n) = ov.axes_len(state, name) {
-        return Err(ExecError::InvalidExpr(format!(
-            "{op_kind}: lens '{name}' has {n} axes; supply one coordinate per axis"
-        )));
     }
     Ok(())
 }
@@ -1226,7 +1209,8 @@ impl DbService {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         ensure_lens_exists(&state, name)?;
-        ensure_single_axis(&state, name, "ttl")?;
+        // TTL is keyed to the axis-0 (valid time) coordinate, so it applies
+        // to ND lenses exactly as it applies to 1-D lenses.
         // WAL first: a failed schema append must leave memory unchanged.
         let op = secs.map_or_else(
             || SchemaOp::UnsetTtl { name: name.into() },

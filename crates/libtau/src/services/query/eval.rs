@@ -58,33 +58,66 @@ pub fn ttl_cutoff(state: &DbState, lens: &str) -> Option<Timestamp> {
 }
 
 pub fn eval_lens(state: &DbState, name: &str, t: Timestamp) -> Result<Option<Value>, ExecError> {
+    eval_lens_as_of(state, name, t, None)
+}
+
+/// Evaluate `name` at valid time `t`, optionally pinned to transaction time
+/// `as_of`.
+///
+/// A `Some(as_of)` pin applies at every level of the evaluation: leaf base
+/// reads resolve newest-wins over the layers written at or before the pin,
+/// derived expressions evaluate against those pinned leaves, and TTL is
+/// bypassed at every level because a pinned query is a bitemporal query and
+/// history must stay queryable as of any past transaction time. With
+/// `None`, reads see the current state and TTL applies to the lens itself
+/// and to every leaf or intermediate derived lens reached.
+pub fn eval_lens_as_of(
+    state: &DbState,
+    name: &str,
+    t: Timestamp,
+    as_of: Option<i64>,
+) -> Result<Option<Value>, ExecError> {
     if state.base_types.contains_key(name) {
-        if ttl_cutoff(state, name).is_some_and(|c| t < c) {
+        if as_of.is_none() && ttl_cutoff(state, name).is_some_and(|c| t < c) {
             return Ok(None);
         }
-        Ok(state.db.at_name(name, t))
+        Ok(as_of.map_or_else(
+            || state.db.at_name(name, t),
+            |a| state.db.get(name, &[t], Some(a)),
+        ))
     } else if let Some(expr) = state.derived.get(name) {
+        if as_of.is_none() && ttl_cutoff(state, name).is_some_and(|c| t < c) {
+            return Ok(None);
+        }
         // An `OVER` bound on a derived lens limits its visible domain.
         if let Some(&(s, e)) = state.derived_ranges.get(name)
             && (t < s || t >= e)
         {
             return Ok(None);
         }
-        eval_expr(state, expr, t)
+        eval_expr_as_of(state, expr, t, as_of)
     } else {
         Err(ExecError::UnknownLens(name.into()))
     }
 }
 
 pub fn eval_expr(state: &DbState, expr: &Expr, t: Timestamp) -> Result<Option<Value>, ExecError> {
+    eval_expr_as_of(state, expr, t, None)
+}
+
+pub fn eval_expr_as_of(
+    state: &DbState,
+    expr: &Expr,
+    t: Timestamp,
+    as_of: Option<i64>,
+) -> Result<Option<Value>, ExecError> {
     match expr {
         Expr::Lit(v) => Ok(Some(v.clone())),
-        Expr::Ident(name) => eval_lens(state, name, t),
-        Expr::Unary { op, expr } => {
-            eval_expr(state, expr, t)?.map_or(Ok(None), |v| apply_unary(*op, v).map(Some))
-        }
+        Expr::Ident(name) => eval_lens_as_of(state, name, t, as_of),
+        Expr::Unary { op, expr } => eval_expr_as_of(state, expr, t, as_of)?
+            .map_or(Ok(None), |v| apply_unary(*op, v).map(Some)),
         Expr::Binary { op, lhs, rhs } => {
-            let left = eval_expr(state, lhs, t)?;
+            let left = eval_expr_as_of(state, lhs, t, as_of)?;
             // Short-circuit: Or with a true left and And with a false left
             // never evaluate the right operand, so an erroring right side
             // (e.g. a divide by zero) stays unobserved. Null/missing and
@@ -95,7 +128,7 @@ pub fn eval_expr(state: &DbState, expr: &Expr, t: Timestamp) -> Result<Option<Va
             if *op == BinOp::And && matches!(left, Some(Value::Bool(false))) {
                 return Ok(Some(Value::Bool(false)));
             }
-            let right = eval_expr(state, rhs, t)?;
+            let right = eval_expr_as_of(state, rhs, t, as_of)?;
             match (left, right) {
                 (Some(a), Some(b)) => apply_binary(*op, a, b).map(Some),
                 _ => Ok(None),
@@ -112,7 +145,7 @@ pub fn eval_expr(state: &DbState, expr: &Expr, t: Timestamp) -> Result<Option<Va
             if abs_start >= abs_end {
                 return Ok(None);
             }
-            eval_agg(state, lens, *func, abs_start, abs_end)
+            eval_agg_as_of(state, lens, *func, abs_start, abs_end, as_of)
         }
     }
 }
@@ -283,6 +316,8 @@ pub fn values_equal(a: &Value, b: &Value) -> Result<bool, ExecError> {
 
 type RangeBoundsResult = Result<(Vec<Timestamp>, Option<Arc<[Layer<Value>]>>), ExecError>;
 
+type PinnedBoundsResult = Result<(Vec<Timestamp>, Option<Vec<Layer<Value>>>), ExecError>;
+
 /// Collect boundary timestamps and a layer snapshot for `name` over `[start, end)`.
 /// Returns `(bounds, snap)` where `snap` is `Some` for base lenses and `None` for derived.
 fn collect_bounds_and_snap(
@@ -362,6 +397,41 @@ pub fn build_range_segments(
         };
         if let Some(f) = filter {
             match eval_expr(state, f, s)? {
+                Some(Value::Bool(true)) => {}
+                _ => continue,
+            }
+        }
+        match out.last_mut() {
+            Some(last) if last.1 == s && last.2 == v => last.1 = e,
+            _ => out.push((s, e, v)),
+        }
+    }
+    Ok(out)
+}
+
+/// Pinned counterpart of [`build_range_segments`]: every value and filter
+/// evaluation resolves as of transaction time `as_of`. Bounds may be a
+/// superset collected from all layers; adjacent equal segments merge, so
+/// bounds introduced by post-pin corrections do not leak into the output.
+pub fn build_range_segments_as_of(
+    state: &DbState,
+    name: &str,
+    bounds: &[Timestamp],
+    filter: Option<&Expr>,
+    as_of: i64,
+) -> Result<Vec<(Timestamp, Timestamp, Value)>, ExecError> {
+    let mut out: Vec<(Timestamp, Timestamp, Value)> =
+        Vec::with_capacity(bounds.len().saturating_sub(1));
+    for w in bounds.windows(2) {
+        let [s, e] = match w {
+            [s, e] => [*s, *e],
+            _ => continue,
+        };
+        let Some(v) = eval_lens_as_of(state, name, s, Some(as_of))? else {
+            continue;
+        };
+        if let Some(f) = filter {
+            match eval_expr_as_of(state, f, s, Some(as_of))? {
                 Some(Value::Bool(true)) => {}
                 _ => continue,
             }
@@ -613,13 +683,25 @@ pub fn agg_avg(segments: &[(i64, Value)]) -> Result<Option<Value>, ExecError> {
     Ok(Some(Value::Float(weighted / int_to_f64(total))))
 }
 
-pub fn collect_agg_segments(
+/// Collect aggregate segments, optionally pinned to transaction time
+/// `as_of`. The pinned path collects bounds only from layers written at or
+/// before the pin; a superset bound from a later correction would split a
+/// segment and corrupt `Count`, unlike range scans where equal adjacent
+/// segments merge back together.
+pub fn collect_agg_segments_as_of(
     state: &DbState,
     lens: &str,
     start: Timestamp,
     end: Timestamp,
+    as_of: Option<i64>,
 ) -> Result<Vec<(i64, Value)>, ExecError> {
-    let (mut bounds, layers_snap) = collect_bounds_and_snap(state, lens, start, end)?;
+    let (mut bounds, layers_snap) = match as_of {
+        None => {
+            let (bounds, snap) = collect_bounds_and_snap(state, lens, start, end)?;
+            (bounds, snap.map(|s| s.to_vec()))
+        }
+        Some(a) => collect_bounds_and_snap_as_of(state, lens, start, end, a)?,
+    };
     bounds.sort_unstable();
     bounds.dedup();
     let mut segments: Vec<(i64, Value)> = Vec::with_capacity(bounds.len().saturating_sub(1));
@@ -631,7 +713,7 @@ pub fn collect_agg_segments(
         let v = if let Some(ref ls) = layers_snap {
             at_layers(ls, s)
         } else {
-            eval_lens(state, lens, s)?
+            eval_lens_as_of(state, lens, s, as_of)?
         };
         if let Some(v) = v {
             segments.push((e.saturating_sub(s), v));
@@ -640,14 +722,107 @@ pub fn collect_agg_segments(
     Ok(segments)
 }
 
-pub fn eval_agg(
+/// Pinned counterpart of `collect_bounds_and_snap`: base lenses return their
+/// layers written at or before `as_of`; derived lenses return no snapshot
+/// and recurse through the expression with the same pin.
+fn collect_bounds_and_snap_as_of(
+    state: &DbState,
+    name: &str,
+    start: Timestamp,
+    end: Timestamp,
+    as_of: i64,
+) -> PinnedBoundsResult {
+    let mut bounds = vec![start, end];
+    if state.base_types.contains_key(name) {
+        let layers: Vec<Layer<Value>> = state.db.layers(name).map_or_else(Vec::new, |ls| {
+            ls.iter()
+                .filter(|l| l.written_at <= as_of)
+                .cloned()
+                .collect()
+        });
+        collect_bounds_from_layers(&layers, start, end, &mut bounds);
+        Ok((bounds, Some(layers)))
+    } else {
+        collect_lens_bounds_as_of(state, name, start, end, as_of, &mut bounds)?;
+        Ok((bounds, None))
+    }
+}
+
+pub fn collect_lens_bounds_as_of(
+    state: &DbState,
+    name: &str,
+    start: Timestamp,
+    end: Timestamp,
+    as_of: i64,
+    out: &mut Vec<Timestamp>,
+) -> Result<(), ExecError> {
+    if state.base_types.contains_key(name) {
+        if let Some(layers) = state.db.layers(name) {
+            let pinned: Vec<Layer<Value>> = layers
+                .iter()
+                .filter(|l| l.written_at <= as_of)
+                .cloned()
+                .collect();
+            collect_bounds_from_layers(&pinned, start, end, out);
+        }
+        Ok(())
+    } else if let Some(expr) = state.derived.get(name) {
+        collect_expr_bounds_as_of(state, expr, start, end, as_of, out)
+    } else {
+        Err(ExecError::UnknownLens(name.into()))
+    }
+}
+
+pub fn collect_expr_bounds_as_of(
+    state: &DbState,
+    expr: &Expr,
+    start: Timestamp,
+    end: Timestamp,
+    as_of: i64,
+    out: &mut Vec<Timestamp>,
+) -> Result<(), ExecError> {
+    match expr {
+        Expr::Lit(_) => Ok(()),
+        Expr::Ident(name) => collect_lens_bounds_as_of(state, name, start, end, as_of, out),
+        Expr::Unary { expr, .. } => collect_expr_bounds_as_of(state, expr, start, end, as_of, out),
+        Expr::Binary { lhs, rhs, .. } => {
+            collect_expr_bounds_as_of(state, lhs, start, end, as_of, out)?;
+            collect_expr_bounds_as_of(state, rhs, start, end, as_of, out)
+        }
+        Expr::Agg {
+            lens,
+            rel_start,
+            rel_end,
+            ..
+        } => {
+            let lo = start.saturating_add((*rel_start).min(*rel_end));
+            let hi = end.saturating_add((*rel_end).max(*rel_start));
+            let mut inner = Vec::new();
+            if lo < hi {
+                collect_lens_bounds_as_of(state, lens, lo, hi, as_of, &mut inner)?;
+            }
+            for p in inner {
+                for shift in [*rel_start, *rel_end] {
+                    let t_change = p.saturating_sub(shift);
+                    if t_change > start && t_change < end {
+                        out.push(t_change);
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+pub fn eval_agg_as_of(
     state: &DbState,
     lens: &str,
     func: AggFunc,
     start: Timestamp,
     end: Timestamp,
+    as_of: Option<i64>,
 ) -> Result<Option<Value>, ExecError> {
-    let segments = collect_agg_segments(state, lens, start, end)?;
+    let segments = collect_agg_segments_as_of(state, lens, start, end, as_of)?;
     if segments.is_empty() {
         return Ok(None);
     }

@@ -109,16 +109,24 @@ temp.at(1800, layer_id=1)
 ```
 
 :::caution
-`as_of` and `layer_id` are mutually exclusive. Passing both raises `TypeError`.
+`as_of` and `layer_id` are mutually exclusive on both `at` and `at_nd`. Passing both raises `TypeError`.
 :::
 
 ```python
 temp.at_nd([1800, 2], as_of=None)
 temp.range(0, 3600)                    # [(start, end, value), ...]
 temp.range(0, 3600, where=temp > 18, limit=10, offset=0)
+temp.range(0, 3600, as_of=1_700_000_000_000)
 temp.reduce(0, 3600, "avg")            # "min" "max" "avg" "sum" "count"
+temp.reduce(0, 3600, "avg", as_of=1_700_000_000_000)
 temp.history()                        # [LayerInfo, ...]
 ```
+
+Every read accepts `as_of`: point lookups, `range`, `range_nd`, the aggregates and the exports below. A pin resolves the whole read as of that transaction time. It works on base, materialised and lazy derived lenses; a derived expression evaluates against leaf data as it stood at the pin. ND lenses pin through `at_nd` and `range_nd`.
+
+`layer_id` pins one stored layer and exists only where layers exist: base and materialised lenses, through `at` or `at_nd`. `history()` follows the same rule and raises `TauError` on a lazy derived lens rather than returning an empty list.
+
+TTL is a live-read rule. Live reads hide valid times before the cutoff, including through derived chains; pinned reads and `history()` ignore TTL, so expired data stays queryable as of the past. `set_ttl` keys to axis 0 and works on ND lenses too.
 
 `LayerInfo` has `id`, `written_at`, `min_start`, `max_end` and `tau_count`.
 
@@ -148,6 +156,7 @@ arr = temp.to_numpy()             # structured array: start, end, value
 arr = temp.to_numpy(0, 3600)      # bounded
 frame = temp.to_frame()           # DataFrame: start, end, value
 x, y = temp.to_step()             # points for a step plot
+x, y = temp.to_step(0, 3600, as_of=1_700_000_000_000)
 
 import matplotlib.pyplot as plt
 fig, ax = plt.subplots()
@@ -182,7 +191,7 @@ with engine.transaction():
 # committed; an exception inside the block rolls back
 ```
 
-You can also call `begin`, `commit` and `rollback` directly.
+You can also call `begin`, `commit` and `rollback` directly. Reads inside a transaction see only committed state: buffered writes become visible, transaction time included, at commit.
 
 ## Persistence
 

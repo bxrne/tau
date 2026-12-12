@@ -79,6 +79,21 @@ Every layer has a monotonically increasing id assigned at append time. When seve
 
 Because each layer carries `written_at`, you can wind the transaction clock back. `lens.at_as_of(t, as_of)` resolves newest-wins over the layers written at or before `as_of`. `lens.history()` lists the layers that survive.
 
+## Transaction-time pins
+
+Every read path accepts an optional transaction-time pin: `at(..., as_of=...)` in Python and `at_as_of` in Rust for point lookups; `range(..., as_of=...)`; `range_nd(..., as_of=...)`; `reduce` and the aggregates (`min`, `max`, `avg`, `sum`, `count`) with `as_of`; and the NumPy, pandas and step exports, which build on `range`. A pin resolves the whole read against the state as of that transaction time.
+
+| Lens kind | Point | Range and aggregates | Layer pin | `history()` |
+|---|---|---|---|---|
+| Base 1-D | `at_as_of` | pinned | `at_layer` | layers |
+| Materialised | `at_as_of` over refresh layers | pinned | `at_layer` | refresh layers |
+| Lazy derived | `at_as_of`; the expression evaluates against pinned leaf data | pinned, filters included | rejected: no layers | rejected: no layers |
+| Base ND | `at_nd(coords, as_of)` | `range_nd(..., as_of)` | `at_nd(..., layer_id=...)` | layers |
+
+Derived lenses are 1-D: a derived or materialised expression may only reference single-axis lenses, so there is no ND derived form. A derived lens queried as of a time before its creation applies its current expression to leaf data as of that time; definitions are immutable, so only the data is pinned. Materialised lenses exist only from creation onward.
+
+TTL is a live-read rule. Live reads (`at`, `at_nd` without a pin, range scans and aggregates without a pin) hide valid times before the cutoff, at every level of a derived chain. Pinned reads and `history()` ignore TTL entirely, so expired data stays queryable as of the past. TTL keys to axis 0, so it applies to ND lenses as it does to 1-D lenses.
+
 ## Expressions and aggregates
 
 An `Expr` is a tree. It holds literals, lens references, unary operators (`-`, `!`), binary operators (`+ - * / % == != < <= > >= && ||`) and aggregates. A rolling aggregate `cpu.avg_over(-600, 0)` covers `[t - 600, t)` at evaluation time `t`. `avg_over` is weighted by duration, `sum_over` adds values and `count_over` counts segments.
