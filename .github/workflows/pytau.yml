@@ -53,4 +53,3 @@ jobs:
       - run: uv run --no-sync --with nbconvert --with ipykernel jupyter nbconvert --to notebook --execute --inplace ../../tutorials/01-getting-started.ipynb
       - run: uv run --no-sync --with nbconvert --with ipykernel jupyter nbconvert --to notebook --execute --inplace ../../tutorials/02-data-science.ipynb
       - run: uv run --no-sync --with nbconvert --with ipykernel jupyter nbconvert --to notebook --execute --inplace ../../tutorials/03-finance.ipynb
-      - run: uv run --no-sync --with nbconvert --with ipykernel jupyter nbconvert --to notebook --execute --inplace ../../tutorials/04-info-and-summaries.ipynb

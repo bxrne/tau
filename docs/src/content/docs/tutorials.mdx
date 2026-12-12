@@ -1,11 +1,11 @@
 ---
 title: Tutorials
-description: Four runnable Jupyter notebooks for getting started, data science, portfolio analytics and info summaries, plus a step by step guided tutorial in Python and Rust.
+description: Three runnable Jupyter notebooks for getting started, data science and portfolio analytics, plus a step by step guided tutorial in Python and Rust.
 ---
 
 import { Tabs, TabItem } from '@astrojs/starlight/components';
 
-Four runnable Jupyter notebooks live in [`tutorials/`](https://github.com/bxrne/tau/tree/master/tutorials) in the repository, with outputs committed so they render anywhere. Each one starts with the same setup cell: leave `DURABLE = False` to run in memory, or flip it to `True`, restart the kernel and rerun from the top to run that notebook against an on-disk database instead.
+Three runnable Jupyter notebooks live in [`tutorials/`](https://github.com/bxrne/tau/tree/master/tutorials) in the repository, with outputs committed so they render anywhere. Each one starts with the same setup cell: leave `DURABLE = False` to run in memory, or flip it to `True`, restart the kernel and rerun from the top to run that notebook against an on-disk database instead.
 
 ### 01 · Getting started
 
@@ -18,10 +18,6 @@ Two days of hourly weather readings loaded as one frame, a restated reading comp
 ### 03 · Portfolio analytics
 
 A year of AAPL and MSFT daily closes from yfinance, a restated close with desk-time replay, a materialised portfolio lens, rebased performance and 20-day trend lenses: [03-finance.ipynb](https://github.com/bxrne/tau/blob/master/tutorials/03-finance.ipynb).
-
-### 04 · Info and summaries
-
-Pandas-style `info()` and `describe()` per lens, dtype-dynamic stats, pinned summaries with corrections, TTL effects, and engine-wide summaries across databases: [04-info-and-summaries.ipynb](https://github.com/bxrne/tau/blob/master/tutorials/04-info-and-summaries.ipynb).
 
 ## Guided tutorial
 
