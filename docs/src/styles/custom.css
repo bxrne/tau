@@ -318,7 +318,7 @@ starlight-tabs [role='tab'][aria-selected='true'] {
   content: '■ ';
 }
 
-/* Navbar wordmark: plain lowercase tau, no icon. */
+/* Navbar wordmark: lowercase tau text beside the tau glyph logo. */
 .site-title {
   font-weight: 700;
   letter-spacing: 0.02em;

@@ -39,6 +39,7 @@ export default defineConfig({
       description:
         'Tau is an embeddable bitemporal time-series engine for Rust and Python. Corrections are appends; nothing is overwritten.',
       favicon: '/favicon.svg',
+      logo: { src: './src/assets/logo.svg', alt: 'Tau' },
       social: [
         {
           icon: 'github',
