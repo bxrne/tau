@@ -78,9 +78,11 @@ Tau is embedded. There is no server.
 
 - **In memory** by default. Good for tests and short-lived work.
 - **WAL file** for single-file durability. Schema and data appends fsync
-  before the store changes. Two live local engines can share one WAL
-  file. A sidecar flock serialises writers. Each engine replays the tail
-  written by the other before it serves reads or writes.
+  before the store changes. Pick one core WAL file and point every
+  engine at it. The rest are replicas. A sidecar flock serialises
+  writers. Each engine replays the tail written by the others before
+  it serves reads or writes. See
+  [Distribution](https://tau.bxrne.com/concepts/distribution/).
 - **Disk** backend with SSTable runs and per-database WAL files under
   one directory.
 

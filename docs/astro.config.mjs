@@ -63,6 +63,7 @@ export default defineConfig({
           items: [
             { label: 'Overview', slug: 'concepts/overview' },
             { label: 'How it works', slug: 'concepts/how-it-works' },
+            { label: 'Distribution', slug: 'concepts/distribution' },
           ],
         },
         {

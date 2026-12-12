@@ -94,7 +94,7 @@ A run is skipped without decoding its body when the footer proves the lens absen
 S:<crc32> <schema op>
 ```
 
-A line with a bad checksum is skipped.
+A line with a bad checksum is skipped. Multiple local engines can share one WAL file as core and replicas; see [Distribution](/concepts/distribution/).
 
 ### Checkpoints
 

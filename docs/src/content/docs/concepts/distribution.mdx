@@ -1,0 +1,134 @@
+---
+title: Distribution
+description: Share one core WAL file between engines. Pick the core WAL path. Every other engine is a replica that tails it.
+---
+
+Tau has no server process. Distribution still works at small scale:
+choose one core WAL file. Point every engine at that file. Each engine
+is a replica of the same log.
+
+```text
+process A, engine A ──┐
+process B, engine B ──┼── flock ── core.wal
+process C, engine C ──┘            core.wal.lock (sidecar)
+```
+
+The core WAL is the only authoritative copy. Replicas hold no separate
+log. A replica keeps an in-memory store. It refreshes that store from
+the core WAL before it serves reads or writes.
+
+## Pick the core WAL
+
+Choose one path and use it everywhere:
+
+```python
+import tau
+
+core = tau.Tau.open_wal("core.wal")
+replica = tau.Tau.open_wal("core.wal")
+```
+
+```rust
+let core = Tau::open_wal("core.wal")?;
+let replica = Tau::open_wal("core.wal")?;
+```
+
+The second call in each pair stands for every other process. Each
+process opens its own engine on the same path. Same host processes
+work. Processes on hosts that share the filesystem also work. See
+[filesystem requirements](#filesystem-requirements) first.
+
+A sidecar file sits next to the core WAL: `core.wal.lock`. Tau creates
+it on open. It never rotates it. The kernel releases the lock when a
+process dies.
+
+:::note[One core WAL per database]
+A WAL file holds one database. Entries carry lens names only. Do not
+mix two named databases into one file. Give each database its own
+core WAL path.
+:::
+
+## How replicas stay current
+
+Three mechanisms keep replicas in step:
+
+1. **A short flock.** Appends, checkpoints and refreshes take an
+   exclusive lock on the sidecar file. The lock covers one operation,
+   not the engine lifetime. One writer runs at a time.
+2. **A file fingerprint.** Each engine remembers the WAL device, inode
+   and accounted length. Growth means append-only tail. The replica
+   replays the new lines into its store.
+3. **Rebuild on mismatch.** Rotation or truncation changes the inode
+   or shrinks the file. The replica clears its store and replays the
+   live WAL from the start. It also reopens its writer by path, so no
+   write lands in a rotated-away file.
+
+Data from the WAL serves first. Schema ops from a tail replay on the
+first write or on the first read that needs them. Writes and
+schema-dependent reads trigger that replay.
+
+Layer ids stay unique across replicas. An append replays the tail
+under the lock first. It then remaps its layer id past every layer
+already in the file. `next_layer_id` resyncs from the store after
+each write.
+
+## What a replica sees
+
+A read on any replica returns the state of the core WAL at refresh
+time. A write on one replica is visible to the next read or write on
+every other replica. No restart is needed on either side.
+
+Two replicas can stay open at the same time. The lock only serialises
+the short refresh and append windows.
+
+## Checkpoints
+
+Any replica can checkpoint. Checkpoint rotation rewrites the core WAL
+to the live layers plus all schema lines. The old file becomes an
+archive next to it.
+
+Other replicas notice the inode change on their next refresh. They
+rebuild from the new live file. Compaction output is a local storage
+detail. It preserves point reads and pinned reads exactly.
+`history()` detail can differ between replicas after independent
+compactions.
+
+## Filesystem requirements
+
+The core WAL directory needs reliable:
+
+- `flock` locking between processes;
+- stable device and inode numbers;
+- atomic appends under the lock;
+- atomic renames for rotation.
+
+A local filesystem meets all four. A shared mount meets them only if
+the mount honours locking and rename semantics. Treat NFS and consumer
+sync folders as unsupported until you test them on your setup. A torn
+or copied-mid-write tail can lose the last lines. Bad-checksum lines
+are skipped on replay.
+
+Two diverged copies of the core WAL are not replicas of each other.
+Do not run writers against two copies and merge them later. File
+level merge will corrupt or lose lines.
+
+## Across machines
+
+This design distributes over one filesystem. It does not replicate
+over a network.
+
+For several machines, replicate the directory with your storage layer.
+Open a replica on a copy only after a sync completes. Keep writers
+coordinated outside Tau while copies catch up. Snapshot backups with
+`engine.backup(db, path)` produce a self-contained WAL you can move
+freely.
+
+Network replication of WAL entries is future work. The shared-file
+mechanism stays the local building block either way.
+
+## Trust
+
+Anyone who can open the core WAL can write to it. File permissions
+are the trust boundary. There is no authentication or signing on WAL
+entries. Keep the core directory private to the processes that should
+write.
