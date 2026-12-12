@@ -184,6 +184,14 @@ pub(crate) fn scan_layers<V: Clone + PartialEq>(
     if start >= end {
         return Vec::new();
     }
+    // One-axis live reads already have the stack in age order. Sweep it in
+    // place so a range does not allocate a clone of every layer header.
+    if fixed.is_empty() && as_of.is_none() {
+        return crate::services::store::layers::sweep_range(layers, start, end)
+            .into_iter()
+            .map(|t| (t.start(), t.end(), t.value))
+            .collect();
+    }
     let arity = fixed.len().saturating_add(1);
     let filtered: Vec<Layer<V>> = layers
         .iter()
