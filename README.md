@@ -134,7 +134,7 @@ lens.load(Loader())
 
 ## Tutorials
 
-Three notebooks with committed outputs cover the whole surface. Open
+Four notebooks with committed outputs cover the whole surface. Open
 them on GitHub or read them in order.
 
 | Notebook | Shows |
@@ -142,6 +142,7 @@ them on GitHub or read them in order.
 | [`01-getting-started.ipynb`](tutorials/01-getting-started.ipynb) | Engines, typed lenses, appends, point and range reads, restated readings, restart on disk |
 | [`02-data-science.ipynb`](tutorials/02-data-science.ipynb) | Frame loads, as-of replay, derived and materialised features, filtered sweeps, numpy and pandas round trips |
 | [`03-finance.ipynb`](tutorials/03-finance.ipynb) | Restated closes with desk-time replay, materialised portfolio value, rolling trend lenses, TTL expiry |
+| [`04-info-and-summaries.ipynb`](tutorials/04-info-and-summaries.ipynb) | Lens `info()` and `describe()`, dtype-dynamic stats, pinned summaries, engine-wide summaries |
 
 Setup commands live in [`tutorials/README.md`](tutorials/README.md). The
 notebooks also render at [tau.bxrne.com/tutorials](https://tau.bxrne.com/tutorials/).
