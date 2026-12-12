@@ -89,7 +89,7 @@ m = engine.xderive("m", temp * 2, (0, 100))         # materialised
 same = engine["temp"]                               # by name
 ```
 
-Lens methods: `name`, `expr`, `append`, `append_batch`, `append_array`, `append_frame`, `load`, `append_nd`, `copy_csv`, `at`, `at_nd`, `range`, `range_nd`, `to_numpy`, `to_frame`, `to_step`, `reduce`, `min`, `max`, `avg`, `sum`, `count`, `min_over`, `max_over`, `avg_over`, `sum_over`, `count_over`, `history`, `set_ttl`, `unset_ttl`, `set_compact`, `unset_compact`, `drop`.
+Lens methods: `name`, `expr`, `append`, `append_batch`, `append_array`, `append_frame`, `load`, `append_nd`, `copy_csv`, `at`, `at_nd`, `range`, `range_nd`, `to_numpy`, `to_frame`, `to_step`, `reduce`, `min`, `max`, `avg`, `sum`, `count`, `min_over`, `max_over`, `avg_over`, `sum_over`, `count_over`, `history`, `info`, `describe`, `set_ttl`, `unset_ttl`, `set_compact`, `unset_compact`, `drop`.
 
 :::caution
 Only a base lens accepts a write. A write through a derived lens raises `tau.TauError`.
@@ -138,6 +138,8 @@ Every read accepts `as_of`: point lookups, `range`, `range_nd`, the aggregates a
 TTL is a live-read rule. Live reads hide valid times before the cutoff, including through derived chains; pinned reads and `history()` ignore TTL, so expired data stays queryable as of the past. `set_ttl` keys to axis 0 and works on ND lenses too.
 
 `LayerInfo` has `id`, `written_at`, `min_start`, `max_end` and `tau_count`.
+
+`lens.info()` returns a `LensInfo`: schema (kind, dtype, axes, TTL), storage counts (layers, stored taus, written range) and `stats`, a dict dynamic on dtype. Numeric stats carry count, missing count, min, max, mean, sample stddev and p25/p50/p75. Str stats carry distinct count, most frequent value and length stats. Bool stats carry true and false counts and the true fraction. Mixed values carry per-type counts. Stats are per resolved segment, matching a `describe()` of `to_frame()`; they are not duration-weighted. `lens.info(as_of=...)` pins the view to a transaction time and bypasses TTL. `lens.describe()` is an alias. Printing a `LensInfo` renders pandas-style text. ND lenses report `stats` as `None`. `engine.info()` returns one `DatabaseInfo` per database; `engine.database_info(name)` returns one database by name.
 
 ## Writes
 

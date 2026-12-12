@@ -183,6 +183,35 @@ impl Tau {
         self.query.lenses()
     }
 
+    /// Summary info for every database, in the style of pandas `info` and
+    /// `describe`: schema, storage counts and dtype-dynamic value stats
+    /// per lens. Databases are sorted by name; lenses by name. The active
+    /// database is flagged on its [`DatabaseInfo`].
+    ///
+    /// This scans the resolved segments of every lens, so it costs one
+    /// full range scan per lens. A derived lens whose expression errors
+    /// over its domain fails the whole query.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`ExecError`] of the first lens whose segment scan
+    /// fails (for example a derived expression error).
+    pub fn info(&self) -> Result<Vec<crate::info::DatabaseInfo>, ExecError> {
+        self.query.info()
+    }
+
+    /// Summary info for the named database, active or not. See
+    /// [`Tau::info`] for what is reported.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError::UnknownDatabase`] when the name does not
+    /// exist, or the [`ExecError`] of the first lens whose segment scan
+    /// fails.
+    pub fn database_info(&self, name: &str) -> Result<crate::info::DatabaseInfo, ExecError> {
+        self.query.database_info(name)
+    }
+
     /// Back up `db_name` to a self-contained WAL file at `path`.
     ///
     /// # Errors
@@ -677,6 +706,46 @@ impl<'a> Lens<'a> {
         range: Option<(Timestamp, Timestamp)>,
     ) -> Result<Vec<LayerInfo>, ExecError> {
         self.engine.query.history(self.name, range)
+    }
+
+    /// Summary info for this lens: schema (kind, dtype, axes, TTL),
+    /// storage (layers, stored taus, write-time range) and value stats
+    /// dynamic on the dtype, computed over the live resolved segments.
+    /// Live info applies TTL, like live reads. Statistics are per
+    /// segment, matching a `describe()` of the exported frame; they are
+    /// not duration-weighted. Multi-axis lenses report storage facts
+    /// only, with `stats` set to `None`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError::NoActiveDatabase`] when no database is
+    /// active, [`ExecError::UnknownLens`] for an unknown name, or the
+    /// evaluation error of a derived lens over its domain.
+    pub fn info(&self) -> Result<crate::info::LensInfo, ExecError> {
+        self.engine.query.lens_info(self.name, None)
+    }
+
+    /// Summary info pinned to transaction time `as_of`. The segment view
+    /// resolves as of the pin and TTL does not apply, like other pinned
+    /// reads.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError::NoActiveDatabase`] when no database is
+    /// active, [`ExecError::UnknownLens`] for an unknown name, or the
+    /// evaluation error of a derived lens over its domain as of the pin.
+    pub fn info_as_of(&self, as_of: i64) -> Result<crate::info::LensInfo, ExecError> {
+        self.engine.query.lens_info(self.name, Some(as_of))
+    }
+
+    /// Alias of [`Lens::info`], matching the pandas `describe` name for
+    /// the value summary.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Lens::info`].
+    pub fn describe(&self) -> Result<crate::info::LensInfo, ExecError> {
+        self.info()
     }
 
     /// Append one interval as a new layer.
@@ -1317,6 +1386,151 @@ mod tests {
         assert_eq!(src2.at(25).unwrap(), None);
         assert_eq!(src2.at(5).unwrap(), Some(Value::Int(v)));
         assert!(reopened.lenses().unwrap().contains(&"inv".to_string()));
+    }
+
+    #[test]
+    fn lens_info_resolves_live_view_and_storage() {
+        use crate::info::LensStats;
+        let engine = Tau::in_memory();
+        let temp = engine.create_lens("temp", Type::Float).unwrap();
+        engine.clock().set_fixed_now_ms(1_000);
+        temp.append_batch(vec![
+            (0, 10, Value::Float(10.0)),
+            (10, 20, Value::Float(20.0)),
+        ])
+        .unwrap();
+        engine.clock().set_fixed_now_ms(2_000);
+        // Correction: newest wins for [10, 20); stored taus still count both.
+        temp.append(10, 20, Value::Float(30.0)).unwrap();
+
+        let info = temp.info().unwrap();
+        assert_eq!(info.name, "temp");
+        assert_eq!(info.kind, crate::info::LensKind::Base);
+        assert_eq!(info.dtype, Some(Type::Float));
+        assert_eq!(info.layers, 2);
+        assert_eq!(info.stored_taus, 3);
+        assert_eq!(info.first_written_at, Some(1_000));
+        assert_eq!(info.last_written_at, Some(2_000));
+        assert_eq!(info.valid_from, Some(0));
+        assert_eq!(info.valid_to, Some(20));
+        assert_eq!(info.segments, 2);
+        assert_eq!(info.covered, 20);
+        assert_eq!(info.null_segments, 0);
+        let LensStats::Numeric(s) = info.stats.unwrap() else {
+            panic!("expected numeric stats");
+        };
+        assert_eq!(s.count, 2);
+        assert_eq!(s.min, Some(10.0));
+        assert_eq!(s.max, Some(30.0));
+        assert_eq!(s.mean, Some(20.0));
+        assert!(matches!(
+            engine.lens("missing").info(),
+            Err(ExecError::UnknownLens(_))
+        ));
+    }
+
+    #[test]
+    fn lens_info_as_of_pins_view_and_bypasses_ttl() {
+        use crate::info::LensStats;
+        let engine = Tau::in_memory();
+        let temp = engine.create_lens("temp", Type::Float).unwrap();
+        engine.clock().set_fixed_now_ms(1_000);
+        temp.append(0, 10, Value::Float(10.0)).unwrap();
+        engine.clock().set_fixed_now_ms(2_000);
+        temp.append(0, 10, Value::Float(20.0)).unwrap();
+        // Move valid-time now to 100 s with a 1 s TTL: cutoff 99 hides
+        // the segment at [0, 10) from the live view entirely.
+        engine.clock().set_fixed_now_ms(100_000);
+        temp.set_ttl(1).unwrap();
+        let live = temp.info().unwrap();
+        assert_eq!(live.segments, 0);
+        assert_eq!(live.layers, 2);
+        let LensStats::Numeric(s) = live.stats.unwrap() else {
+            panic!("expected numeric stats");
+        };
+        assert_eq!(s.count, 0);
+
+        // Pinned reads bypass TTL and see the belief at the pin.
+        let pinned = temp.info_as_of(1_500).unwrap();
+        assert_eq!(pinned.as_of, Some(1_500));
+        let LensStats::Numeric(s) = pinned.stats.unwrap() else {
+            panic!("expected numeric stats");
+        };
+        assert_eq!(s.mean, Some(10.0));
+        let pinned_now = temp.info_as_of(2_500).unwrap();
+        let LensStats::Numeric(s) = pinned_now.stats.unwrap() else {
+            panic!("expected numeric stats");
+        };
+        assert_eq!(s.mean, Some(20.0));
+    }
+
+    #[test]
+    fn lens_info_reports_kind_dtype_and_nd_limits() {
+        use crate::info::{LensKind, LensStats};
+        let engine = Tau::in_memory();
+        let temp = engine.create_lens("temp", Type::Float).unwrap();
+        temp.append(0, 10, 1.5).unwrap();
+        engine.derive("double", temp.expr() * 2.0, None).unwrap();
+        engine
+            .xderive("eager", temp.expr() * 2.0, Some((0, 10)))
+            .unwrap();
+        let grid = engine
+            .create_lens_nd("grid", Type::Int, &["time", "device"])
+            .unwrap();
+        grid.append_nd(vec![(vec![(0, 10), (0, 1)], Value::Int(5))])
+            .unwrap();
+
+        let lazy = engine.lens("double").info().unwrap();
+        assert_eq!(lazy.kind, LensKind::Derived);
+        assert_eq!(lazy.dtype, None);
+        assert_eq!(lazy.layers, 0);
+        let LensStats::Numeric(s) = lazy.stats.unwrap() else {
+            panic!("expected numeric stats");
+        };
+        assert_eq!(s.mean, Some(3.0));
+
+        let eager = engine.lens("eager").info().unwrap();
+        assert_eq!(eager.kind, LensKind::Materialised);
+        assert_eq!(eager.dtype, Some(Type::Float));
+        assert_eq!(engine.lens("eager").describe().unwrap(), eager);
+
+        let nd = grid.info().unwrap();
+        assert_eq!(nd.kind, LensKind::Base);
+        assert_eq!(nd.axes, vec!["time".to_string(), "device".to_string()]);
+        assert_eq!(nd.stats, None);
+        assert_eq!(nd.stored_taus, 1);
+        assert_eq!(nd.valid_from, Some(0));
+        assert_eq!(nd.valid_to, Some(10));
+    }
+
+    #[test]
+    fn engine_info_spans_all_databases() {
+        let engine = Tau::new();
+        engine.create_database("b").unwrap();
+        let x = engine.create_lens("x", Type::Int).unwrap();
+        x.append(0, 10, 7).unwrap();
+        engine.create_database("a").unwrap();
+        engine.use_database("a").unwrap();
+        engine.create_lens("empty", Type::Str).unwrap();
+
+        let infos = engine.info().unwrap();
+        assert_eq!(infos.len(), 2);
+        assert_eq!(infos[0].name, "a");
+        assert!(infos[0].active);
+        assert_eq!(infos[0].lenses.len(), 1);
+        assert_eq!(infos[0].lenses[0].name, "empty");
+        assert_eq!(infos[1].name, "b");
+        assert!(!infos[1].active);
+        assert_eq!(infos[1].lenses[0].name, "x");
+
+        let one = engine.database_info("b").unwrap();
+        assert_eq!(one.lenses[0].segments, 1);
+        assert!(matches!(
+            engine.database_info("missing"),
+            Err(ExecError::UnknownDatabase(_))
+        ));
+        let text = engine.info().unwrap()[0].to_string();
+        assert!(text.contains("Database 'a' (active)"), "{text}");
     }
 
     #[hegel::test]

@@ -68,6 +68,43 @@ class LayerInfo:
     max_end: int
     tau_count: int
 
+LensKind: TypeAlias = Literal["base", "derived", "materialised"]
+
+class LensInfo:
+    """Summary of one lens returned by `Lens.info`.
+
+    `stats` is a dict dynamic on the dtype of the values: numeric stats
+    carry count, missing, non_finite, min, max, mean, stddev and p25/p50/p75;
+    str stats carry count, missing, distinct, most_frequent ([value, count]
+    or None) and min_len/max_len/mean_len; bool stats carry count, missing,
+    true_count, false_count and true_fraction; mixed stats carry per-type
+    counts. `stats` is None for multi-axis lenses.
+    """
+
+    name: str
+    kind: LensKind
+    dtype: str | None
+    axes: list[str]
+    ttl_secs: int | None
+    as_of: int | None
+    layers: int
+    stored_taus: int
+    first_written_at: int | None
+    last_written_at: int | None
+    valid_from: int | None
+    valid_to: int | None
+    segments: int
+    covered: int
+    null_segments: int
+    stats: dict[str, Any] | None
+
+class DatabaseInfo:
+    """Summary of one database returned by `Tau.info`."""
+
+    name: str
+    active: bool
+    lenses: list[LensInfo]
+
 class Expr:
     """A composable temporal expression."""
     def and_(self, other: Any) -> Expr: ...
@@ -224,6 +261,16 @@ class Lens:
         Lazy derived lenses store no layers; calling this on one raises
         `TauError`.
         """
+    def info(self, *, as_of: int | None = ...) -> LensInfo:
+        """Summary info: schema, storage counts and dtype-dynamic stats.
+
+        Stats are computed over the resolved segments, per segment like a
+        `describe()` of `to_frame()`. Live info applies TTL; `as_of` pins
+        the view and bypasses TTL. Multi-axis lenses report storage facts
+        only (`stats` is None).
+        """
+    def describe(self, *, as_of: int | None = ...) -> LensInfo:
+        """Alias of `info`, matching the pandas `describe` name."""
     def set_ttl(self, secs: int) -> None: ...
     def unset_ttl(self) -> None: ...
     def set_compact(self, threshold: int) -> None: ...
@@ -301,6 +348,10 @@ class Tau:
     def create_database(self, name: str) -> None: ...
     def drop_database(self, name: str) -> None: ...
     def use_database(self, name: str) -> None: ...
+    def info(self) -> list[DatabaseInfo]:
+        """Summary info for every database, sorted by name."""
+    def database_info(self, name: str) -> DatabaseInfo:
+        """Summary info for the named database, active or not."""
     def lens(self, name: str) -> Lens: ...
     def create_lens(self, name: str, dtype: DTypeLike) -> Lens: ...
     def create_lens_nd(self, name: str, dtype: DTypeLike, axes: Sequence[str]) -> Lens: ...

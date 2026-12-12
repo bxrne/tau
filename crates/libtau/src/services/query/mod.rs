@@ -2,9 +2,11 @@
 
 pub(crate) mod eval;
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, RwLock};
 
 use crate::expr::{AggFunc, Expr};
+use crate::info::{DatabaseInfo, LensInfo, LensKind};
 use crate::model::Timestamp;
 use crate::services::db::{
     Database, DbState, ExecError, LayerInfo, Registry, ensure_base_lens, ensure_lens_exists,
@@ -82,6 +84,133 @@ fn fast_serve_arc(db_arc: &Arc<RwLock<DbState>>, name: &str) -> Option<FastServe
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     fast_serve(&state, name)
+}
+
+fn database_info_in_arc(
+    db_arc: &Arc<RwLock<DbState>>,
+    name: &str,
+    active: bool,
+) -> Result<DatabaseInfo, ExecError> {
+    crate::services::db::refresh_db_arc(db_arc)?;
+    ensure_schemas_replayed(db_arc);
+    let state = db_arc
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut names: BTreeSet<String> = state.base_types.keys().cloned().collect();
+    names.extend(state.derived.keys().cloned());
+    let mut lenses = Vec::with_capacity(names.len());
+    for lens_name in &names {
+        lenses.push(lens_info_in_state(&state, lens_name, None)?);
+    }
+    Ok(DatabaseInfo {
+        name: name.to_string(),
+        active,
+        lenses,
+    })
+}
+
+/// Build the [`LensInfo`] for `name` from one consistent state snapshot.
+/// Live info applies TTL; a pinned view bypasses it, like the range scans.
+fn lens_info_in_state(
+    state: &DbState,
+    name: &str,
+    as_of: Option<i64>,
+) -> Result<LensInfo, ExecError> {
+    ensure_lens_exists(state, name)?;
+    let kind = if state.xderived.contains_key(name) {
+        LensKind::Materialised
+    } else if state.base_types.contains_key(name) {
+        LensKind::Base
+    } else {
+        LensKind::Derived
+    };
+    let dtype = state.base_types.get(name).copied();
+    let axes = state.axes.get(name).cloned().unwrap_or_default();
+    let ttl_secs = state.ttl_secs.get(name).copied();
+
+    let layers = state.db.layers(name);
+    let (layer_count, stored_taus, first_written_at, last_written_at, stored_from, stored_to) =
+        layers.as_deref().map_or_else(
+            || (0, 0, None, None, None, None),
+            |ls| {
+                let mut stored = 0usize;
+                let mut first: Option<i64> = None;
+                let mut last: Option<i64> = None;
+                let mut from: Option<Timestamp> = None;
+                let mut to: Option<Timestamp> = None;
+                for layer in ls {
+                    stored = stored.saturating_add(layer.taus.len());
+                    first = Some(first.map_or(layer.written_at, |f| f.min(layer.written_at)));
+                    last = Some(last.map_or(layer.written_at, |l| l.max(layer.written_at)));
+                    if !layer.taus.is_empty() {
+                        from = Some(from.map_or(layer.min_start, |f| f.min(layer.min_start)));
+                        to = Some(to.map_or(layer.max_end, |t| t.max(layer.max_end)));
+                    }
+                }
+                (ls.len(), stored, first, last, from, to)
+            },
+        );
+
+    // Multi-axis lenses have no single resolved segment list, so they
+    // report storage facts and axis-0 extent only.
+    if !axes.is_empty() {
+        return Ok(LensInfo {
+            name: name.to_string(),
+            kind,
+            dtype,
+            axes,
+            ttl_secs,
+            as_of,
+            layers: layer_count,
+            stored_taus,
+            first_written_at,
+            last_written_at,
+            valid_from: stored_from,
+            valid_to: stored_to,
+            segments: 0,
+            covered: 0,
+            null_segments: 0,
+            stats: None,
+        });
+    }
+
+    let start = match as_of {
+        Some(_) => Timestamp::MIN,
+        None => ttl_cutoff(state, name).unwrap_or(Timestamp::MIN),
+    };
+    let (bounds, snap) = collect_range_bounds(state, name, start, Timestamp::MAX, None)?;
+    let segments = match as_of {
+        Some(a) => build_range_segments_as_of(state, name, &bounds, None, a)?,
+        None => build_range_segments(state, name, &bounds, snap.as_deref(), None)?,
+    };
+    let covered = segments.iter().fold(0i64, |acc, (s, e, _)| {
+        acc.saturating_add(e.saturating_sub(*s))
+    });
+    let null_segments = segments
+        .iter()
+        .filter(|(_, _, v)| *v == Value::Null)
+        .count();
+    let valid_from = segments.first().map(|(s, _, _)| *s);
+    let valid_to = segments.last().map(|(_, e, _)| *e);
+    let value_stats = crate::info::stats_from_segments(&segments, dtype);
+    Ok(LensInfo {
+        name: name.to_string(),
+        kind,
+        dtype,
+        axes,
+        ttl_secs,
+        as_of,
+        layers: layer_count,
+        stored_taus,
+        first_written_at,
+        last_written_at,
+        valid_from,
+        valid_to,
+        segments: segments.len(),
+        covered,
+        null_segments,
+        stats: Some(value_stats),
+    })
 }
 
 /// Optional modifiers for a 1-D range scan.
@@ -442,6 +571,69 @@ impl QueryService {
         let mut names: Vec<String> = reg.databases.keys().cloned().collect();
         names.sort();
         names
+    }
+
+    /// Summary info for one lens in the active database.
+    ///
+    /// Statistics are computed over the resolved segments of the live
+    /// view (TTL applied) or of the `as_of` pin (TTL bypassed). The scan
+    /// covers the full time axis, so this costs one range scan; a derived
+    /// lens whose expression errors over its domain fails the query.
+    pub(crate) fn lens_info(&self, name: &str, as_of: Option<i64>) -> Result<LensInfo, ExecError> {
+        let db_arc = self.active_db_arc()?;
+        ensure_schemas_replayed(&db_arc);
+        let state = db_arc
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        lens_info_in_state(&state, name, as_of)
+    }
+
+    /// Summary info for the named database, active or not.
+    pub(crate) fn database_info(&self, name: &str) -> Result<DatabaseInfo, ExecError> {
+        let db_arc = {
+            let reg = self
+                .registry
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let arc = reg
+                .databases
+                .get(name)
+                .cloned()
+                .ok_or_else(|| ExecError::UnknownDatabase(name.to_string()))?;
+            let active = reg.active.as_deref() == Some(name);
+            (arc, active)
+        };
+        database_info_in_arc(&db_arc.0, name, db_arc.1)
+    }
+
+    /// Summary info for every database, sorted by database name. Each
+    /// database lists its lenses sorted by lens name.
+    pub(crate) fn info(&self) -> Result<Vec<DatabaseInfo>, ExecError> {
+        let snapshot: Vec<(String, Arc<RwLock<DbState>>, bool)> = {
+            let reg = self
+                .registry
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut names: Vec<&String> = reg.databases.keys().collect();
+            names.sort();
+            names
+                .into_iter()
+                .filter_map(|name| {
+                    reg.databases.get(name).map(|arc| {
+                        (
+                            name.clone(),
+                            arc.clone(),
+                            reg.active.as_deref() == Some(name.as_str()),
+                        )
+                    })
+                })
+                .collect()
+        };
+        let mut out = Vec::with_capacity(snapshot.len());
+        for (name, db_arc, active) in &snapshot {
+            out.push(database_info_in_arc(db_arc, name, *active)?);
+        }
+        Ok(out)
     }
 
     pub(crate) fn lenses(&self) -> Result<Vec<String>, ExecError> {

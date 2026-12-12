@@ -92,6 +92,7 @@ let hot = temp.range(0, 3600).filter(temp.expr() > 18.0).limit(10).collect()?;
 let then = temp.range(0, 3600).as_of(1_700_000_000_000).collect()?;
 let avg = temp.avg(0, 3600, None)?;             // min, max, avg, sum, count
 let hist = temp.history(None)?;                 // Vec<LayerInfo>
+let info = temp.info()?;                        // LensInfo
 ```
 
 `range` returns a builder: `.filter(expr)`, `.limit(n)`, `.offset(n)`, `.as_of(ts)` and `.collect()`. Aggregates return `Option<Value>`: `None` for an empty window. `avg` is time-weighted. `reduce`, `min`, `max`, `avg`, `sum` and `count` each take a trailing `as_of: Option<i64>`.
@@ -101,6 +102,8 @@ Every read accepts a pin. `at_as_of` works on base, materialised and lazy derive
 Multi-dimensional reads: `at_nd(&[t, x], as_of)` takes one coordinate per axis, with `as_of` an `Option<i64>`. `at_layer_nd(&[t, x], id)` pins one ND layer. `range_nd(start, end, fixed, as_of)` sweeps valid time with the other axes fixed.
 
 `LayerInfo` has `id`, `written_at`, `min_start`, `max_end` and `tau_count`.
+
+`temp.info()` returns a `LensInfo`: schema (kind, dtype, axes, TTL), storage counts (layers, stored taus, written range) and `stats`, dynamic on dtype (numeric, text, bool or mixed counts and percentiles; see `libtau::info`). Stats are per resolved segment, matching the exported frame; they are not duration-weighted. `info_as_of` pins the view and bypasses TTL. `engine.info()` returns one `DatabaseInfo` per database, and `engine.database_info(name)` one database by name. Printing a `LensInfo` renders pandas-style text. ND lenses report `stats` as `None`.
 
 ## Writes
 

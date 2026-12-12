@@ -1135,6 +1135,34 @@ impl PyLens {
         layers_to_py(py, layers)
     }
 
+    /// Summary info for this lens: schema, storage counts and
+    /// dtype-dynamic value stats over the resolved segments.
+    ///
+    /// Live info applies TTL; `as_of` pins the view to a transaction
+    /// time and bypasses TTL. Statistics are per segment, matching a
+    /// `describe()` of `to_frame()`. Multi-axis lenses report storage
+    /// facts only (`stats` is `None`).
+    #[pyo3(signature = (*, as_of = None))]
+    fn info(&self, py: Python<'_>, as_of: Option<i64>) -> PyResult<PyLensInfo> {
+        let engine = Arc::clone(&self.engine);
+        let db = self.db.clone();
+        let name = self.name.clone();
+        let inner = py
+            .detach(move || {
+                run_bound(&engine, db.as_deref(), &name, |l| {
+                    as_of.map_or_else(|| l.info(), |a| l.info_as_of(a))
+                })
+            })
+            .map_err(exec_err)?;
+        Ok(PyLensInfo { inner })
+    }
+
+    /// Alias of `info`, matching the pandas `describe` name.
+    #[pyo3(signature = (*, as_of = None))]
+    fn describe(&self, py: Python<'_>, as_of: Option<i64>) -> PyResult<PyLensInfo> {
+        self.info(py, as_of)
+    }
+
     /// Set the time-to-live of this lens.
     fn set_ttl(&self, secs: i64) -> PyResult<()> {
         self.bound_admin(|l| l.set_ttl(secs).map(|_| ()))
@@ -1274,6 +1302,210 @@ impl PyLayerInfo {
             "LayerInfo(id={}, written_at={}, min_start={}, max_end={}, tau_count={})",
             self.id, self.written_at, self.min_start, self.max_end, self.tau_count
         )
+    }
+}
+
+/// Lens summary as a dict, dynamic on the dtype of the values. The `kind`
+/// key is `numeric`, `str`, `bool` or `mixed`.
+fn stats_to_dict(py: Python<'_>, stats: &libtau::LensStats) -> PyResult<Py<PyDict>> {
+    use libtau::LensStats;
+    let d = PyDict::new(py);
+    match stats {
+        LensStats::Numeric(s) => {
+            d.set_item("kind", "numeric")?;
+            d.set_item("count", s.count)?;
+            d.set_item("missing", s.missing)?;
+            d.set_item("non_finite", s.non_finite)?;
+            d.set_item("min", s.min)?;
+            d.set_item("max", s.max)?;
+            d.set_item("mean", s.mean)?;
+            d.set_item("stddev", s.stddev)?;
+            d.set_item("p25", s.p25)?;
+            d.set_item("p50", s.p50)?;
+            d.set_item("p75", s.p75)?;
+        }
+        LensStats::Text(s) => {
+            d.set_item("kind", "str")?;
+            d.set_item("count", s.count)?;
+            d.set_item("missing", s.missing)?;
+            d.set_item("distinct", s.distinct)?;
+            match &s.most_frequent {
+                Some((value, count)) => {
+                    let pair = PyList::empty(py);
+                    pair.append(value.clone())?;
+                    pair.append(count)?;
+                    d.set_item("most_frequent", pair)?;
+                }
+                None => d.set_item("most_frequent", py.None())?,
+            }
+            d.set_item("min_len", s.min_len)?;
+            d.set_item("max_len", s.max_len)?;
+            d.set_item("mean_len", s.mean_len)?;
+        }
+        LensStats::Bool(s) => {
+            d.set_item("kind", "bool")?;
+            d.set_item("count", s.count)?;
+            d.set_item("missing", s.missing)?;
+            d.set_item("true_count", s.true_count)?;
+            d.set_item("false_count", s.false_count)?;
+            d.set_item("true_fraction", s.true_fraction)?;
+        }
+        LensStats::Mixed(s) => {
+            d.set_item("kind", "mixed")?;
+            d.set_item("count", s.count)?;
+            d.set_item("missing", s.missing)?;
+            d.set_item("int_count", s.int_count)?;
+            d.set_item("float_count", s.float_count)?;
+            d.set_item("str_count", s.str_count)?;
+            d.set_item("bool_count", s.bool_count)?;
+        }
+    }
+    Ok(d.unbind())
+}
+
+/// Summary of one lens: schema, storage counts and dtype-dynamic value
+/// stats over the resolved segments. `print(info)` renders pandas-style
+/// text. `stats` is `None` for multi-axis lenses.
+#[pyclass(name = "LensInfo", frozen)]
+struct PyLensInfo {
+    inner: libtau::LensInfo,
+}
+
+#[pymethods]
+impl PyLensInfo {
+    #[getter]
+    fn name(&self) -> String {
+        self.inner.name.clone()
+    }
+
+    /// `base`, `derived` or `materialised`.
+    #[getter]
+    const fn kind(&self) -> &'static str {
+        self.inner.kind.as_str()
+    }
+
+    /// Declared dtype tag, or `None` for a lazy derived lens.
+    #[getter]
+    fn dtype(&self) -> Option<&'static str> {
+        self.inner.dtype.map(Type::as_str)
+    }
+
+    #[getter]
+    fn axes(&self) -> Vec<String> {
+        self.inner.axes.clone()
+    }
+
+    #[getter]
+    const fn ttl_secs(&self) -> Option<i64> {
+        self.inner.ttl_secs
+    }
+
+    #[getter]
+    const fn as_of(&self) -> Option<i64> {
+        self.inner.as_of
+    }
+
+    #[getter]
+    const fn layers(&self) -> usize {
+        self.inner.layers
+    }
+
+    #[getter]
+    const fn stored_taus(&self) -> usize {
+        self.inner.stored_taus
+    }
+
+    #[getter]
+    const fn first_written_at(&self) -> Option<i64> {
+        self.inner.first_written_at
+    }
+
+    #[getter]
+    const fn last_written_at(&self) -> Option<i64> {
+        self.inner.last_written_at
+    }
+
+    #[getter]
+    const fn valid_from(&self) -> Option<i64> {
+        self.inner.valid_from
+    }
+
+    #[getter]
+    const fn valid_to(&self) -> Option<i64> {
+        self.inner.valid_to
+    }
+
+    #[getter]
+    const fn segments(&self) -> usize {
+        self.inner.segments
+    }
+
+    #[getter]
+    const fn covered(&self) -> i64 {
+        self.inner.covered
+    }
+
+    #[getter]
+    const fn null_segments(&self) -> usize {
+        self.inner.null_segments
+    }
+
+    /// Value summary by dtype, or `None` for multi-axis lenses.
+    #[getter]
+    fn stats(&self, py: Python<'_>) -> PyResult<Option<Py<PyDict>>> {
+        match &self.inner.stats {
+            Some(stats) => Ok(Some(stats_to_dict(py, stats)?)),
+            None => Ok(None),
+        }
+    }
+
+    fn __repr__(&self) -> String {
+        self.inner.to_string()
+    }
+
+    fn __str__(&self) -> String {
+        self.inner.to_string()
+    }
+}
+
+/// Summary of one database: name, active flag and per-lens infos.
+#[pyclass(name = "DatabaseInfo", frozen)]
+struct PyDatabaseInfo {
+    inner: libtau::DatabaseInfo,
+}
+
+#[pymethods]
+impl PyDatabaseInfo {
+    #[getter]
+    fn name(&self) -> String {
+        self.inner.name.clone()
+    }
+
+    #[getter]
+    const fn active(&self) -> bool {
+        self.inner.active
+    }
+
+    #[getter]
+    fn lenses(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let list = PyList::empty(py);
+        for lens in &self.inner.lenses {
+            list.append(Py::new(
+                py,
+                PyLensInfo {
+                    inner: lens.clone(),
+                },
+            )?)?;
+        }
+        Ok(list.unbind().into_any())
+    }
+
+    fn __repr__(&self) -> String {
+        self.inner.to_string()
+    }
+
+    fn __str__(&self) -> String {
+        self.inner.to_string()
     }
 }
 
@@ -1431,6 +1663,24 @@ impl PyTau {
     #[getter]
     fn lenses(&self) -> PyResult<Vec<String>> {
         self.inner.lenses().map_err(exec_err)
+    }
+
+    /// Summary info for every database, sorted by name. Each entry lists
+    /// its lenses with schema, storage counts and dtype-dynamic stats.
+    fn info(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let dbs = self.inner.info().map_err(exec_err)?;
+        let list = PyList::empty(py);
+        for db in dbs {
+            list.append(Py::new(py, PyDatabaseInfo { inner: db })?)?;
+        }
+        Ok(list.unbind().into_any())
+    }
+
+    /// Summary info for the named database, active or not.
+    fn database_info(&self, name: &str) -> PyResult<PyDatabaseInfo> {
+        Ok(PyDatabaseInfo {
+            inner: self.inner.database_info(name).map_err(exec_err)?,
+        })
     }
 
     /// Whether a transaction is open.
@@ -1609,6 +1859,8 @@ fn tau(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyLens>()?;
     m.add_class::<PyExpr>()?;
     m.add_class::<PyLayerInfo>()?;
+    m.add_class::<PyLensInfo>()?;
+    m.add_class::<PyDatabaseInfo>()?;
     m.add_class::<PyTransaction>()?;
     m.add_class::<PyDType>()?;
     let dtype = m.py().get_type::<PyDType>();
