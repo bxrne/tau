@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.2.0](https://github.com/bxrne/tau/compare/libtau-v1.1.0...libtau-v1.2.0) (2026-12-12)
+
+
+### Features
+
+* **libtau:** serve reads from the WAL before replaying schema ops ([05a7bac](https://github.com/bxrne/tau/commit/05a7bac96158710c800901637cf2716555b5c8e7))
+* **libtau:** share one WAL file between live engines ([d4aa655](https://github.com/bxrne/tau/commit/d4aa6557bc127a8b79214235dd7870df23baec5e))
+* **pytau:** publish wheels for macOS, Windows and Linux ARM ([8233be3](https://github.com/bxrne/tau/commit/8233be3f7817e6e7a20ec2e989e240a9b05a6be0))
+
 ## [1.1.0](https://github.com/bxrne/tau/compare/libtau-v1.0.0...libtau-v1.1.0) (2026-12-12)
 
 
