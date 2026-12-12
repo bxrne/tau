@@ -911,6 +911,7 @@ mod tests {
             axes: HashMap::default(),
             compact_overrides: HashMap::default(),
             clock: std::sync::Arc::new(crate::clock::Clock::system()),
+            pending_schemas: None,
         }
     }
 

@@ -7,8 +7,8 @@ use std::sync::{Arc, RwLock};
 use crate::expr::{AggFunc, Expr};
 use crate::model::Timestamp;
 use crate::services::db::{
-    DbState, ExecError, LayerInfo, Registry, ensure_base_lens, ensure_lens_exists,
-    ensure_single_axis,
+    Database, DbState, ExecError, LayerInfo, Registry, ensure_base_lens, ensure_lens_exists,
+    ensure_schemas_replayed, ensure_single_axis,
 };
 use crate::value::Value;
 use eval::{
@@ -28,6 +28,60 @@ fn apply_offset_limit<T>(v: Vec<T>, offset: Option<usize>, limit: Option<usize>)
 
 pub(crate) struct QueryService {
     registry: Arc<RwLock<Registry>>,
+}
+
+/// A WAL-backed snapshot that can serve base data while schema ops are
+/// still parked unreplayed.
+struct FastServe {
+    db: Database<Value>,
+    arity: usize,
+}
+
+/// True when a parked op sets or unsets TTL on this lens. Fast serving
+/// must not bypass a TTL the maps do not know about yet.
+fn pending_ttl_for(state: &DbState, name: &str) -> bool {
+    let Some(ops) = &state.pending_schemas else {
+        return false;
+    };
+    ops.iter().any(|raw| {
+        matches!(
+            crate::schema::SchemaOp::decode(raw),
+            Some(
+                crate::schema::SchemaOp::SetTtl { name: n, .. }
+                    | crate::schema::SchemaOp::UnsetTtl { name: n },
+            )
+                if n == name
+        )
+    })
+}
+
+/// Snapshot for serving `name` from WAL data before its schema ops replay.
+/// Only for lenses unknown to the schema maps with stored layers and no
+/// parked TTL op.
+fn fast_serve(state: &DbState, name: &str) -> Option<FastServe> {
+    if state.pending_schemas.is_none()
+        || state.base_types.contains_key(name)
+        || state.derived.contains_key(name)
+        || state.xderived.contains_key(name)
+        || pending_ttl_for(state, name)
+    {
+        return None;
+    }
+    let layers = state.db.layers(name)?;
+    let arity = layers
+        .iter()
+        .find_map(|layer| layer.taus.first().map(crate::model::Tau::arity))?;
+    Some(FastServe {
+        db: state.db.clone(),
+        arity,
+    })
+}
+
+fn fast_serve_arc(db_arc: &Arc<RwLock<DbState>>, name: &str) -> Option<FastServe> {
+    let state = db_arc
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    fast_serve(&state, name)
 }
 
 /// Optional modifiers for a 1-D range scan.
@@ -56,6 +110,12 @@ impl QueryService {
 
     pub(crate) fn at(&self, name: &str, t: Timestamp) -> Result<Option<Value>, ExecError> {
         let db_arc = self.active_db_arc()?;
+        if let Some(fast) = fast_serve_arc(&db_arc, name)
+            && fast.arity == 1
+        {
+            return Ok(fast.db.at_name(name, t));
+        }
+        ensure_schemas_replayed(&db_arc);
         let state = db_arc
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -73,6 +133,12 @@ impl QueryService {
         as_of: Option<i64>,
     ) -> Result<Option<Value>, ExecError> {
         let db_arc = self.active_db_arc()?;
+        if let Some(fast) = fast_serve_arc(&db_arc, name)
+            && fast.arity == ts.len()
+        {
+            return Ok(fast.db.get(name, ts, as_of));
+        }
+        ensure_schemas_replayed(&db_arc);
         let state = db_arc
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -202,6 +268,27 @@ impl QueryService {
         range: Option<(Timestamp, Timestamp)>,
     ) -> Result<Vec<LayerInfo>, ExecError> {
         let db_arc = self.active_db_arc()?;
+        if let Some(fast) = fast_serve_arc(&db_arc, name) {
+            return Ok(fast
+                .db
+                .layer_infos(name)
+                .into_iter()
+                .filter(|(_, _, min_start, max_end, _)| match range {
+                    Some((start, end)) => *max_end > start && *min_start < end,
+                    None => true,
+                })
+                .map(
+                    |(id, written_at, min_start, max_end, tau_count)| LayerInfo {
+                        id,
+                        written_at,
+                        min_start,
+                        max_end,
+                        tau_count,
+                    },
+                )
+                .collect());
+        }
+        ensure_schemas_replayed(&db_arc);
         let state = db_arc
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -243,6 +330,14 @@ impl QueryService {
             return Err(ExecError::InvalidRange);
         }
         let db_arc = self.active_db_arc()?;
+        if filter.is_none()
+            && let Some(fast) = fast_serve_arc(&db_arc, name)
+            && fast.arity == 1
+        {
+            let out = fast.db.scan(name, start, end, &[], as_of);
+            return Ok(apply_offset_limit(out, offset, limit));
+        }
+        ensure_schemas_replayed(&db_arc);
         let state = db_arc
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -282,6 +377,12 @@ impl QueryService {
             return Err(ExecError::InvalidRange);
         }
         let db_arc = self.active_db_arc()?;
+        if let Some(fast) = fast_serve_arc(&db_arc, name)
+            && fast.arity == fixed.len().saturating_add(1)
+        {
+            return Ok(fast.db.scan(name, start, end, fixed, as_of));
+        }
+        ensure_schemas_replayed(&db_arc);
         let state = db_arc
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -345,6 +446,7 @@ impl QueryService {
 
     pub(crate) fn lenses(&self) -> Result<Vec<String>, ExecError> {
         let db_arc = self.active_db_arc()?;
+        ensure_schemas_replayed(&db_arc);
         let state = db_arc
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);

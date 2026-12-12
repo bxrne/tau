@@ -1082,6 +1082,51 @@ mod tests {
         assert_eq!(a.lens("y").at(5).unwrap(), Some(Value::Int(7)));
     }
 
+    #[test]
+    fn wal_first_reads_serve_before_schema_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("first.wal");
+        {
+            let a = Tau::open_wal(&path).unwrap();
+            let x = a.create_lens("x", Type::Int).unwrap();
+            x.append(0, 10, 1).unwrap();
+            let expr = x.expr() * 2i64;
+            a.derive("double", expr, None).unwrap();
+        }
+        // Open defers schema replay. The base read serves from WAL data.
+        let b = Tau::open_wal(&path).unwrap();
+        assert_eq!(b.lens("x").at(5).unwrap(), Some(Value::Int(1)));
+        assert_eq!(
+            b.lens("x").range(0, 10).collect().unwrap(),
+            vec![(0, 10, Value::Int(1))]
+        );
+        assert_eq!(b.lens("x").history(None).unwrap().len(), 1);
+        // A derived read needs its definition. It replays the parked ops.
+        assert_eq!(b.lens("double").at(5).unwrap(), Some(Value::Int(2)));
+        // Writes after replay behave normally.
+        b.lens("x").append(0, 10, 3).unwrap();
+        assert_eq!(b.lens("x").at(5).unwrap(), Some(Value::Int(3)));
+        assert_eq!(b.lens("double").at(5).unwrap(), Some(Value::Int(6)));
+    }
+
+    #[test]
+    fn wal_first_ttl_blocks_fast_serve_until_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ttl.wal");
+        {
+            let a = Tau::open_wal(&path).unwrap();
+            a.clock().set_fixed_now_ms(2_000_000);
+            let x = a.create_lens("x", Type::Int).unwrap();
+            x.append(0, 100, 1).unwrap();
+            x.set_ttl(10).unwrap();
+        }
+        // The parked SetTtl op blocks fast serving. Replay applies TTL.
+        // The cutoff is valid time 1990, so the read hides the layer.
+        let b = Tau::open_wal(&path).unwrap();
+        assert_eq!(b.lens("x").at(50).unwrap(), None);
+        assert_eq!(b.lens("x").history(None).unwrap().len(), 1);
+    }
+
     #[hegel::test]
     fn pbt_engine_backup_and_restore_preserve_reads(tc: TestCase) {
         let engine = Tau::in_memory();

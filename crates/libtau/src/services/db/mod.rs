@@ -170,6 +170,11 @@ pub(crate) struct DbState {
     pub(crate) axes: HashMap<String, Vec<String>>,
     pub(crate) compact_overrides: HashMap<String, usize>,
     pub(crate) clock: Arc<Clock>,
+    /// Schema ops replayed from the WAL but not yet applied to the maps
+    /// above. `None` means fully replayed. Data reads serve from the
+    /// WAL-tailed store while this is `Some`. Writes and schema-dependent
+    /// reads replay it first. See `ensure_schemas_replayed`.
+    pub(crate) pending_schemas: Option<Vec<String>>,
 }
 
 impl DbState {
@@ -186,6 +191,7 @@ impl DbState {
             axes: HashMap::default(),
             compact_overrides: HashMap::default(),
             clock,
+            pending_schemas: None,
         }
     }
 
@@ -664,23 +670,49 @@ pub(crate) fn refresh_db_arc(db_arc: &Arc<RwLock<DbState>>) -> Result<(), ExecEr
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.db.refresh_external()?
     };
-    let schemas = match outcome {
-        WalRefresh::Unchanged => Vec::new(),
-        WalRefresh::Appended(s) | WalRefresh::Rebuilt(s) => s,
-    };
-    if schemas.is_empty() {
+    // Park schema ops instead of replaying them. The store already holds
+    // the WAL data, so reads can serve from it right away. Writes and
+    // schema-dependent reads replay the parked ops through
+    // `ensure_schemas_replayed`.
+    {
         let mut state = db_arc
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match outcome {
+            WalRefresh::Unchanged => {}
+            WalRefresh::Appended(schemas) => match state.pending_schemas.as_mut() {
+                Some(parked) => parked.extend(schemas),
+                None => state.pending_schemas = Some(schemas),
+            },
+            WalRefresh::Rebuilt(schemas) => {
+                // A rebuilt file carries the full schema history.
+                state.pending_schemas = Some(schemas);
+            }
+        }
         sync_next_layer_id(&mut state);
-        return Ok(());
     }
-    DbService::replay_schema_ops(db_arc, &schemas);
+    Ok(())
+}
+
+/// Replay parked schema ops into the schema maps, if any. No-op when the
+/// WAL schemas are already applied.
+pub(crate) fn ensure_schemas_replayed(db_arc: &Arc<RwLock<DbState>>) {
+    let ops = {
+        let mut state = db_arc
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.pending_schemas.take()
+    };
+    let Some(ops) = ops else {
+        return;
+    };
+    if !ops.is_empty() {
+        DbService::replay_schema_ops(db_arc, &ops);
+    }
     let mut state = db_arc
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     sync_next_layer_id(&mut state);
-    Ok(())
 }
 
 /// The mutation service.
@@ -723,7 +755,7 @@ impl DbService {
             reg.databases.insert("default".to_string(), db_arc.clone());
             reg.active = Some("default".to_string());
         }
-        Self::replay_schema_ops(&db_arc, &schema_ops);
+        Self::defer_schema_ops(&db_arc, schema_ops);
         Ok(())
     }
 
@@ -818,6 +850,7 @@ impl DbService {
     ) -> Result<(), ExecError> {
         if !in_replay {
             refresh_db_arc(db_arc)?;
+            ensure_schemas_replayed(db_arc);
         }
         match op {
             LensOp::CreateLens { name, ty, axes } => {
@@ -869,6 +902,7 @@ impl DbService {
         let mut overlays: HashMap<Option<String>, TxnOverlay> = HashMap::default();
         for (db_name, op) in &entries {
             let db_arc = self.resolve_db_arc(db_name.as_deref())?;
+            ensure_schemas_replayed(&db_arc);
             let overlay = overlays.entry(db_name.clone()).or_default();
             let state = db_arc
                 .read()
@@ -964,8 +998,21 @@ impl DbService {
                 reg.active = Some(name.into());
             }
         }
-        Self::replay_schema_ops(&db_arc, &schema_ops);
+        Self::defer_schema_ops(&db_arc, schema_ops);
         Ok(())
+    }
+
+    /// Park WAL schema ops for lazy replay. The store already holds the
+    /// WAL data. `ensure_schemas_replayed` applies them on first write
+    /// or schema-dependent read.
+    fn defer_schema_ops(db_arc: &Arc<RwLock<DbState>>, ops: Vec<String>) {
+        if ops.is_empty() {
+            return;
+        }
+        let mut state = db_arc
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.pending_schemas = Some(ops);
     }
 
     fn replay_schema_ops(db_arc: &Arc<RwLock<DbState>>, encoded_ops: &[String]) {
@@ -1354,6 +1401,7 @@ impl DbService {
                 .ok_or_else(|| ExecError::UnknownDatabase(name.into()))?
         };
         refresh_db_arc(&db_arc)?;
+        ensure_schemas_replayed(&db_arc);
         let state = db_arc
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1465,7 +1513,7 @@ impl DbService {
                 reg.active = Some(name.into());
             }
         }
-        Self::replay_schema_ops(&db_arc, &schema_ops);
+        Self::defer_schema_ops(&db_arc, schema_ops);
         Ok(())
     }
 }
@@ -1670,6 +1718,7 @@ fn preflight_rematerialise(
         axes: state.axes.clone(),
         compact_overrides: state.compact_overrides.clone(),
         clock: state.clock.clone(),
+        pending_schemas: state.pending_schemas.clone(),
     };
     let mut visited = HashSet::default();
     rematerialise_dependents(&mut scratch_state, name, &mut visited)
@@ -1901,13 +1950,9 @@ mod tests {
         // Nothing persisted: a fresh replay of the same WAL lacks the lens.
         drop(svc);
         let (svc2, _) = service_with_wal(dir.path());
-        assert!(
-            !active_state(&svc2)
-                .read()
-                .unwrap()
-                .derived
-                .contains_key("deep")
-        );
+        let state2 = active_state(&svc2);
+        ensure_schemas_replayed(&state2);
+        assert!(!state2.read().unwrap().derived.contains_key("deep"));
     }
 
     #[test]
@@ -1922,13 +1967,9 @@ mod tests {
         .unwrap();
         drop(svc);
         let (svc2, _) = service_with_wal(dir.path());
-        assert!(
-            active_state(&svc2)
-                .read()
-                .unwrap()
-                .derived
-                .contains_key("deep")
-        );
+        let state2 = active_state(&svc2);
+        ensure_schemas_replayed(&state2);
+        assert!(state2.read().unwrap().derived.contains_key("deep"));
     }
 
     #[test]
