@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.3.0](https://github.com/bxrne/tau/compare/libtau-v1.2.0...libtau-v1.3.0) (2026-12-12)
+
+
+### Features
+
+* **libtau:** add lens and database info summaries ([8e781ed](https://github.com/bxrne/tau/commit/8e781ed9bb1c0a444b2ec9fdde47e0a9c5fb52ad))
+* **libtau:** add optional hybrid-signed WAL entries ([84356b1](https://github.com/bxrne/tau/commit/84356b1f6c4e0e162b4c59b4ef5280aad05c07a4))
+
 ## [1.2.0](https://github.com/bxrne/tau/compare/libtau-v1.1.0...libtau-v1.2.0) (2026-12-12)
 
 
