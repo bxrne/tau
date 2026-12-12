@@ -69,9 +69,7 @@ fn io_err(e: std::io::Error) -> PyErr {
 
 /// Load a signing key file, generating and saving a fresh key when missing.
 #[cfg(feature = "signing")]
-fn load_or_generate_signing_key(
-    key_path: &std::path::Path,
-) -> PyResult<libtau::HybridSigningKey> {
+fn load_or_generate_signing_key(key_path: &std::path::Path) -> PyResult<libtau::HybridSigningKey> {
     if key_path.exists() {
         libtau::HybridSigningKey::load_from_file(key_path).map_err(io_err)
     } else {
@@ -1350,8 +1348,7 @@ impl PyTau {
         let key_file =
             key_path.unwrap_or_else(|| PathBuf::from(format!("{}.signingkey", path.display())));
         let key = load_or_generate_signing_key(&key_file)?;
-        let inner =
-            Tau::open_wal_signed_threshold(path, key, compact_threshold).map_err(io_err)?;
+        let inner = Tau::open_wal_signed_threshold(path, key, compact_threshold).map_err(io_err)?;
         Ok(Self {
             inner: Arc::new(inner),
         })
