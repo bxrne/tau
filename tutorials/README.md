@@ -8,29 +8,53 @@ instead of in memory.
 
 ## Setting up with uv
 
-No preinstalled Jupyter or editor kernel is needed. uv builds an ephemeral
-environment for each command below, so nothing notebook-related lives in the
-project environment.
+The tutorials are their own uv project. `[tool.uv.sources]` in
+`pyproject.toml` resolves `taudb` to `crates/pytau` in this checkout, so
+`uv sync` builds the Rust extension into `tutorials/.venv` with maturin.
+No released wheel and no preinstalled Jupyter are involved. `.python-version`
+pins CPython 3.14; uv downloads it on first sync if needed.
 
-Build the extension once, from the repository root:
+From the repository root:
 
 ```sh
-uv sync --project crates/pytau
-uv run --project crates/pytau maturin develop
+uv sync --project tutorials
 ```
 
-Open the notebooks:
+After editing Rust in `crates/pytau`, rebuild the extension into this
+environment. A plain `uv sync` leaves an editable install unchecked, so
+the notebooks keep the old binary:
 
 ```sh
-uv run --project crates/pytau --with jupyterlab jupyter lab tutorials/
+uv sync --project tutorials --reinstall-package taudb
 ```
 
-Re-execute in place (the same form CI uses):
+### VS Code
+
+Open the repository root. `.vscode/settings.json` there sets the Python
+interpreter to `tutorials/.venv/bin/python`, and `.vscode/extensions.json`
+recommends the Python and Jupyter extensions. Open a notebook in
+`tutorials/` and select the `.venv` kernel from the kernel picker (top
+right of the notebook editor); VS Code offers it because it is the
+workspace interpreter, and `ipykernel` is a dependency of this project.
+Running cells then uses `tutorials/.venv` with no further setup.
+
+Opening `tutorials/` as the workspace folder works too; the same settings
+live in `tutorials/.vscode/`.
+
+### Command line
+
+Open the notebooks with JupyterLab:
 
 ```sh
-uv run --project crates/pytau --no-sync --with nbconvert --with ipykernel jupyter nbconvert --to notebook --execute --inplace tutorials/01-getting-started.ipynb
-uv run --project crates/pytau --no-sync --with nbconvert --with ipykernel jupyter nbconvert --to notebook --execute --inplace tutorials/02-data-science.ipynb
-uv run --project crates/pytau --no-sync --with nbconvert --with ipykernel jupyter nbconvert --to notebook --execute --inplace tutorials/03-finance.ipynb
+uv run --project tutorials --with jupyterlab jupyter lab tutorials/
+```
+
+Re-execute in place:
+
+```sh
+uv run --project tutorials --with nbconvert jupyter nbconvert --to notebook --execute --inplace tutorials/01-getting-started.ipynb
+uv run --project tutorials --with nbconvert jupyter nbconvert --to notebook --execute --inplace tutorials/02-data-science.ipynb
+uv run --project tutorials --with nbconvert jupyter nbconvert --to notebook --execute --inplace tutorials/03-finance.ipynb
 ```
 
 | Notebook | Shows |
