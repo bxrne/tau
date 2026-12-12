@@ -10,6 +10,12 @@ requires-python = ">=3.10"
 license = "Apache-2.0"
 dynamic = ["version"]
 
+# Dev tooling requires Python >=3.11.5; Pillow >=13 and soupsieve >=3
+# dropped older interpreters and have no patched releases for them.
+# The shipped wheel remains installable on Python >=3.10 through abi3.
+[tool.uv.dependency-groups]
+dev = { requires-python = ">=3.11.5" }
+
 [dependency-groups]
 dev = [
     "maturin>=1.0,<2.0",
