@@ -14,6 +14,8 @@ tutorials/tau-demo-data
 .wrangler/cache/wrangler-account.json
 docs/.wrangler/cache/pages.json
 docs/.wrangler/cache/wrangler-account.json
+**/.venv/
+**/.ipynb_checkpoints/
 **/.hypothesis
 **/.pytest_cache
 **/.ruff_cache
