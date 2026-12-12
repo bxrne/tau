@@ -262,7 +262,7 @@ The WAL replays on open, so the data survives a restart.
 
 ### Step 9: export to numpy and pandas
 
-The series moves straight into the scientific Python stack. NumPy and pandas import lazily on first use.
+The series moves straight into the scientific Python stack. NumPy and pandas import lazily on first use. Install them with the extras: `uv pip install "taudb[data]"`. The unified ingestion entry point is `lens.load(frame)`; see the [Python Reference](/python/#load-any-source).
 
 ```python
 frame = temp.to_frame()          # DataFrame: start, end, value
@@ -281,3 +281,4 @@ temp.append_array([7200, 10800], [10800, 14400], [20.4, 20.6])
 - [Rust Reference](/rust/): every method of `libtau`.
 - [Overview](/concepts/overview/): the data model in depth.
 - [How it works](/concepts/how-it-works/): compaction, WAL and concurrency.
+- [Distribution](/concepts/distribution/): one core WAL file, every other engine a replica.

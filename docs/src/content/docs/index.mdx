@@ -88,11 +88,16 @@ A lens can also carry extra axes besides valid time: instrument, venue, region. 
 
 There is no server to run and no query language to learn. Embed `libtau` in Rust or `tau` in Python. The Python distribution is `taudb` and the import name is `tau`.
 
+Several engines can share one WAL file. Pick a core WAL. Point every engine at it. The rest are replicas. See [Distribution](/concepts/distribution/).
+
 <Tabs syncKey="language">
 <TabItem label="Python">
 
 ```bash
-uv pip install taudb
+uv pip install taudb                 # core engine only
+uv pip install "taudb[numpy]"        # add numpy exports and dtype forms
+uv pip install "taudb[pandas]"       # add pandas frames
+uv pip install "taudb[data]"         # add both extras
 ```
 
 ```python
@@ -139,6 +144,7 @@ let value = fahrenheit.at(1800)?;
   <LinkCard title="Quickstart" href="/quickstart/" description="Install Tau and record a first correction. Five minutes, Python or Rust." />
   <LinkCard title="Tutorials" href="/tutorials/" description="Three runnable notebooks, plus a step by step correction story in Python and Rust." />
   <LinkCard title="Concepts" href="/concepts/overview/" description="Intervals, layers and lenses. The data model, without the storage." />
+  <LinkCard title="Distribution" href="/concepts/distribution/" description="One core WAL file, every other engine a replica. No server needed." />
   <LinkCard title="Python Reference" href="/python/" description="Every method of the tau module: reads, writes, transactions, persistence and exports." />
   <LinkCard title="Rust Reference" href="/rust/" description="Every method of libtau: the same engine, called from Rust." />
 </CardGrid>

@@ -40,7 +40,7 @@ let fahrenheit = engine.derive("fahrenheit", temp.expr() * 1.8 + 32.0, None)?;
 | `Tau::with_threshold(n)` | In-memory engine with compaction threshold `n`. |
 | `Tau::in_memory()` | In-memory engine with a `default` database created and active. |
 | `Tau::with_backend(backend, n)` | Engine whose new databases use `backend` at threshold `n`. |
-| `Tau::open_wal(path)` | One `default` database in memory, durable through one WAL file. Returns `io::Result`. |
+| `Tau::open_wal(path)` | One `default` database in memory, durable through one WAL file. Several engines can open the same file as core and replicas; see [Distribution](/concepts/distribution/). Returns `io::Result`. |
 | `Tau::open_wal_threshold(path, n)` | As `open_wal`, with compaction threshold `n`. |
 | `Tau::open_disk(dir)` | SSTable runs plus a per-database WAL under `dir`. Returns `io::Result`. |
 | `Tau::open_disk_options(dir, n, wal_fsync_each, wal_max_bytes)` | Disk engine with explicit threshold, fsync and WAL size cap. |

@@ -17,10 +17,16 @@ Python 3.10 or newer with [uv](https://docs.astral.sh/uv/), or a current Rust to
 <TabItem label="Python">
 
 ```sh
-uv pip install taudb
+uv pip install taudb                  # core engine only
+uv pip install "taudb[numpy]"         # add numpy exports and dtype forms
+uv pip install "taudb[pandas]"        # add pandas frames
+uv pip install "taudb[data]"          # add both extras
 ```
 
-The distribution is `taudb`. The import name is `tau`.
+The distribution is `taudb`. The import name is `tau`. The core install
+has no third-party dependencies: add the extras only if you use numpy
+or pandas. Wheels cover Linux x86_64 and ARM, macOS x86_64 and ARM, and
+Windows x86_64.
 
 </TabItem>
 <TabItem label="Rust">
@@ -135,3 +141,4 @@ engine.clock().clear_fixed();
 - [Overview](/concepts/overview/): intervals, layers and lenses in depth.
 - [Python Reference](/python/): every method of the `tau` module.
 - [Rust Reference](/rust/): every method of `libtau`.
+- [Distribution](/concepts/distribution/): share one core WAL file between engines.

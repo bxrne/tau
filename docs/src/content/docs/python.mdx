@@ -15,8 +15,14 @@ The distribution is `taudb`. The import name is `tau`. Use [`uv`](https://docs.a
 
 ```sh
 uv venv
-uv pip install taudb
+uv pip install taudb                  # core engine only
+uv pip install "taudb[numpy]"         # numpy exports and dtype forms
+uv pip install "taudb[pandas]"        # pandas frames
+uv pip install "taudb[data]"          # both extras
 ```
+
+The core module has no third-party imports. Numpy and pandas are optional
+extras. Exports import them lazily on first use.
 
 To install from a built wheel:
 
@@ -24,7 +30,10 @@ To install from a built wheel:
 uv pip install dist/taudb-*.whl
 ```
 
-Wheels are stable-ABI (`abi3`, CPython 3.10 and newer): one wheel per OS and architecture. An sdist is published for other platforms.
+Wheels are stable-ABI (`abi3`, CPython 3.10 and newer) for Linux x86_64
+and ARM, macOS x86_64 and ARM, and Windows x86_64. An sdist is published
+as the fallback for other platforms. Building from sdist needs a Rust
+toolchain.
 
 ## Build from source
 
@@ -80,7 +89,7 @@ m = engine.xderive("m", temp * 2, (0, 100))         # materialised
 same = engine["temp"]                               # by name
 ```
 
-Lens methods: `name`, `expr`, `append`, `append_batch`, `append_array`, `append_frame`, `append_nd`, `copy_csv`, `at`, `at_nd`, `range`, `range_nd`, `to_numpy`, `to_frame`, `to_step`, `reduce`, `min`, `max`, `avg`, `sum`, `count`, `min_over`, `max_over`, `avg_over`, `sum_over`, `count_over`, `history`, `set_ttl`, `unset_ttl`, `set_compact`, `unset_compact`, `drop`.
+Lens methods: `name`, `expr`, `append`, `append_batch`, `append_array`, `append_frame`, `load`, `append_nd`, `copy_csv`, `at`, `at_nd`, `range`, `range_nd`, `to_numpy`, `to_frame`, `to_step`, `reduce`, `min`, `max`, `avg`, `sum`, `count`, `min_over`, `max_over`, `avg_over`, `sum_over`, `count_over`, `history`, `set_ttl`, `unset_ttl`, `set_compact`, `unset_compact`, `drop`.
 
 :::caution
 Only a base lens accepts a write. A write through a derived lens raises `tau.TauError`.
@@ -143,12 +152,43 @@ temp.copy_csv("readings.csv")
 
 A batch is one atomic layer. The intervals must not overlap and each must have `start < end`. A violation writes nothing. `append_array` takes parallel arrays of starts, ends and values of equal length. `append_frame` reads the `start`, `end` and `value` columns of a dataframe; pass `start=`, `end=` or `value=` to use other column names.
 
+### Load any source
+
+`lens.load(source)` is the one ingestion entry point. It returns the row
+count loaded. Each source loads as one layer. Loader batches load one
+layer per batch.
+
+```python
+lens.load("readings.csv")                            # CSV path, copy_csv format
+lens.load(frame)                                     # pandas or polars-style frame
+lens.load(frame, start="lo", end="hi", value="v")
+lens.load({"start": starts, "end": ends, "value": values})
+lens.load(structured_array)                          # numpy structured array
+lens.load((s, e, v) for s, e, v in rows)             # iterable of triples
+```
+
+Data loaders can implement the loader protocol. A loader yields batches
+from `__tau_batches__()`. Each batch may be any source `load` accepts.
+
+```python
+class Loader:
+    def __tau_batches__(self):
+        yield [(0, 10, 1.5)]
+        yield [(10, 20, 2.5)]
+
+lens.load(Loader())
+```
+
+Frame-like sources are read through item access and `tolist()` or the
+polars-style `to_list()`. No array library is imported by `load` itself.
+
 ## NumPy, pandas and matplotlib
 
 The core module has no third-party imports. Each export imports its library lazily on first call, so install the library you use:
 
 ```sh
-uv pip install numpy pandas matplotlib
+uv pip install "taudb[data]"     # numpy and pandas
+uv pip install matplotlib        # only for to_step plots
 ```
 
 ```python
@@ -165,7 +205,7 @@ ax.step(x, y, where="post")
 
 Bounds default to the full time axis. In `to_numpy`, `start` and `end` are `<i8`; the `value` dtype is inferred from the non-null values (`<f8`, `<i8`, `?` or object). A `None` in a float column becomes NaN; other columns with a null and empty or all-null exports use object. In `to_step`, a gap between segments inserts one NaN so the line breaks instead of interpolating across the gap.
 
-`append_array` and `append_frame` need no imports: they convert arguments through `tolist()` when available, so numpy arrays, pandas Series, DataFrames and plain sequences all work.
+`append_array`, `append_frame` and `load` need no imports: they convert arguments through `tolist()` or `to_list()` when available, so numpy arrays, pandas Series, DataFrames, polars-style frames and plain sequences all work.
 
 For a runnable version of every snippet here, including the plot, see `tutorials/02-data-science.ipynb` in the repository.
 
@@ -195,7 +235,7 @@ You can also call `begin`, `commit` and `rollback` directly. Reads inside a tran
 
 ## Persistence
 
-`Tau.open_wal` keeps one `default` database in memory and makes it durable through one WAL file. `Tau.open_disk` gives each database a manifest, run files and a WAL under one directory. `backup(db_name, path)` writes a database to a WAL file and `restore(db_name, path)` reads it back.
+`Tau.open_wal` keeps one `default` database in memory and makes it durable through one WAL file. Several engines can open the same WAL file at once. Pick one core WAL path. Every other engine is a replica that tails it. See [Distribution](/concepts/distribution/). `Tau.open_disk` gives each database a manifest, run files and a WAL under one directory. `backup(db_name, path)` writes a database to a WAL file and `restore(db_name, path)` reads it back.
 
 ## Deterministic clock and fault injection
 
