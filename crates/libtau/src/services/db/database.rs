@@ -699,6 +699,130 @@ mod tests {
     }
 
     #[hegel::test]
+    fn pbt_shared_wal_two_writers_converge(tc: TestCase) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shared.wal");
+        let a = Database::open(InMemory::<i64>::new(), &path).unwrap();
+        let b = Database::open(InMemory::<i64>::new(), &path).unwrap();
+        let ops = tc.draw(gs::integers::<usize>().min_value(1).max_value(24));
+        for _ in 0..ops {
+            let choice = tc.draw(gs::integers::<i64>().min_value(0).max_value(4));
+            match choice {
+                0 => {
+                    let taus = tc.draw(taus_gen().filter(|v| !v.is_empty()));
+                    a.append("x", Layer::new_at(1, taus, 0)).unwrap();
+                }
+                1 => {
+                    let taus = tc.draw(taus_gen().filter(|v| !v.is_empty()));
+                    b.append("x", Layer::new_at(1, taus, 0)).unwrap();
+                }
+                2 => a.checkpoint().unwrap(),
+                3 => b.checkpoint().unwrap(),
+                _ => {
+                    let taus = tc.draw(taus_gen().filter(|v| !v.is_empty()));
+                    a.append("y", Layer::new_at(1, taus, 0)).unwrap();
+                }
+            }
+        }
+        a.refresh_external().unwrap();
+        b.refresh_external().unwrap();
+        let c = Database::open(InMemory::<i64>::new(), &path).unwrap();
+        let probe = tc.draw(gs::integers::<i64>().min_value(-10).max_value(500));
+        assert_eq!(a.at_name("x", probe), b.at_name("x", probe));
+        assert_eq!(a.at_name("x", probe), c.at_name("x", probe));
+        assert_eq!(a.at_name("y", probe), c.at_name("y", probe));
+        let mut ids: Vec<u64> = a
+            .layer_infos("x")
+            .iter()
+            .chain(a.layer_infos("y").iter())
+            .map(|info| info.0)
+            .collect();
+        ids.sort_unstable();
+        let total = ids.len();
+        ids.dedup();
+        assert_eq!(
+            ids.len(),
+            total,
+            "layer ids must stay unique across writers"
+        );
+    }
+
+    #[test]
+    fn shared_wal_concurrent_handles_preserve_all_appends() {
+        use std::thread;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("concurrent.wal");
+        let a = Database::open(InMemory::<i64>::with_threshold(usize::MAX), &path).unwrap();
+        let b = Database::open(InMemory::<i64>::with_threshold(usize::MAX), &path).unwrap();
+        let path_a = path.clone();
+        let path_b = path.clone();
+        let ta = thread::spawn(move || {
+            let db = Database::open(InMemory::<i64>::with_threshold(usize::MAX), &path_a).unwrap();
+            for i in 0..16 {
+                db.append("x", layer(1, &[(i * 10, i * 10 + 10, i)]))
+                    .unwrap();
+            }
+            db
+        });
+        let tb = thread::spawn(move || {
+            let db = Database::open(InMemory::<i64>::with_threshold(usize::MAX), &path_b).unwrap();
+            for i in 0..16 {
+                db.append("x", layer(1, &[(1000 + i * 10, 1010 + i * 10, 100 + i)]))
+                    .unwrap();
+            }
+            db
+        });
+        let da = ta.join().unwrap();
+        let db2 = tb.join().unwrap();
+        drop(a);
+        drop(b);
+        let c = Database::open(InMemory::<i64>::with_threshold(usize::MAX), &path).unwrap();
+        for i in 0..16 {
+            assert_eq!(c.at_name("x", i * 10), Some(i));
+            assert_eq!(c.at_name("x", 1000 + i * 10), Some(100 + i));
+        }
+        let ids: Vec<u64> = c.layer_infos("x").iter().map(|info| info.0).collect();
+        assert_eq!(ids, (1..=32).collect::<Vec<u64>>());
+        da.refresh_external().unwrap();
+        assert_eq!(da.at_name("x", 1000), Some(100));
+        db2.refresh_external().unwrap();
+        assert_eq!(db2.at_name("x", 0), Some(0));
+    }
+
+    #[test]
+    fn sstable_database_tails_external_wal_appends() {
+        use crate::services::store::Sstable;
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("db");
+        let walpath = base.with_extension("wal");
+        let store: Sstable<i64> = Sstable::open(&base).unwrap();
+        let db = Database::open(store, &walpath).unwrap();
+        db.append("x", layer(1, &[(0, 10, 1)])).unwrap();
+        {
+            let mut wal = Wal::open(&walpath).unwrap();
+            let entry = WalEntry::from_layer("x", &layer(77, &[(0, 10, 2)]));
+            wal.append(&entry).unwrap();
+        }
+        db.refresh_external().unwrap();
+        assert_eq!(db.at_name("x", 5), Some(2));
+        db.checkpoint().unwrap();
+        assert_eq!(db.at_name("x", 5), Some(2));
+        {
+            let mut wal = Wal::open(&walpath).unwrap();
+            let entry = WalEntry::from_layer("x", &layer(78, &[(10, 20, 3)]));
+            wal.append(&entry).unwrap();
+        }
+        db.refresh_external().unwrap();
+        assert_eq!(db.at_name("x", 15), Some(3));
+        assert_eq!(db.at_name("x", 5), Some(2));
+        drop(db);
+        let store2: Sstable<i64> = Sstable::open(&base).unwrap();
+        let db2 = Database::open(store2, &walpath).unwrap();
+        assert_eq!(db2.at_name("x", 5), Some(2));
+        assert_eq!(db2.at_name("x", 15), Some(3));
+    }
+
+    #[hegel::test]
     fn pbt_base_lookup_matches_layer_lookup(tc: TestCase) {
         let taus = tc.draw(taus_gen());
         let probe = tc.draw(gs::integers::<i64>().min_value(-5).max_value(500));

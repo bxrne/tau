@@ -1128,6 +1128,62 @@ mod tests {
     }
 
     #[hegel::test]
+    fn pbt_wal_first_serves_match_fully_replayed_origin(tc: TestCase) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("first.wal");
+        let rounds = tc.draw(gs::integers::<usize>().min_value(1).max_value(3));
+        let mut all: Vec<(i64, i64, i64)> = Vec::new();
+        let (lo, hi) = {
+            let a = Tau::open_wal(&path).unwrap();
+            let x = a.create_lens("x", Type::Int).unwrap();
+            let mut lo = i64::MAX;
+            let mut hi = i64::MIN;
+            for _ in 0..rounds {
+                let batch = tc.draw(taus_gen().filter(|v| !v.is_empty()));
+                for &(s, e, _) in &batch {
+                    lo = lo.min(s);
+                    hi = hi.max(e);
+                }
+                x.append_batch(
+                    batch
+                        .iter()
+                        .map(|&(s, e, v)| (s, e, Value::Int(v)))
+                        .collect(),
+                )
+                .unwrap();
+                all.extend(batch.iter().copied());
+            }
+            let expr = x.expr() * 2i64;
+            a.derive("double", expr.clone(), None).unwrap();
+            a.xderive("eager", expr, Some((lo, hi))).unwrap();
+            (lo, hi)
+        };
+        let probe = tc.draw(
+            gs::integers::<i64>()
+                .min_value(lo)
+                .max_value(hi.saturating_sub(1)),
+        );
+        let expected = reference(&all, probe);
+        let expected_value = expected.map(Value::Int);
+        let expected_double = expected.map(|v| Value::Int(v.wrapping_mul(2)));
+
+        // Open defers schema replay. Stored data serves from the WAL.
+        let b = Tau::open_wal(&path).unwrap();
+        assert_eq!(b.lens("x").at(probe).unwrap(), expected_value);
+        assert_eq!(b.lens("eager").at(probe).unwrap(), expected_double);
+        assert_eq!(b.lens("x").history(None).unwrap().len(), rounds);
+        let fast_range = b.lens("x").range(lo, hi).collect().unwrap();
+        // Derived reads replay the parked ops. Results must not change.
+        assert_eq!(b.lens("double").at(probe).unwrap(), expected_double);
+        assert_eq!(b.lens("x").range(lo, hi).collect().unwrap(), fast_range);
+        // Writes after replay rematerialise on this engine too.
+        b.lens("x").append(lo, lo.saturating_add(1), 777).unwrap();
+        assert_eq!(b.lens("x").at(lo).unwrap(), Some(Value::Int(777)));
+        assert_eq!(b.lens("eager").at(lo).unwrap(), Some(Value::Int(1554)));
+        assert_eq!(b.lens("double").at(lo).unwrap(), Some(Value::Int(1554)));
+    }
+
+    #[hegel::test]
     fn pbt_engine_backup_and_restore_preserve_reads(tc: TestCase) {
         let engine = Tau::in_memory();
         let taus = tc.draw(taus_gen().filter(|v| !v.is_empty()));
