@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.0](https://github.com/bxrne/tau/compare/pytau-v0.3.0...pytau-v0.4.0) (2026-12-12)
+
+
+### Features
+
+* **pytau:** publish wheels for macOS, Windows and Linux ARM ([8233be3](https://github.com/bxrne/tau/commit/8233be3f7817e6e7a20ec2e989e240a9b05a6be0))
+
 ## [0.3.0](https://github.com/bxrne/tau/compare/pytau-v0.2.0...pytau-v0.3.0) (2026-12-12)
 
 
