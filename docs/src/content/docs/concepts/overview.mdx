@@ -81,7 +81,7 @@ Because each layer carries `written_at`, you can wind the transaction clock back
 
 ## Transaction-time pins
 
-Every read path accepts an optional transaction-time pin: `at(..., as_of=...)` in Python and `at_as_of` in Rust for point lookups; `range(..., as_of=...)`; `range_nd(..., as_of=...)`; `reduce` and the aggregates (`min`, `max`, `avg`, `sum`, `count`) with `as_of`; and the NumPy, pandas and step exports, which build on `range`. A pin resolves the whole read against the state as of that transaction time.
+Every read path accepts an optional transaction-time pin: `at(..., as_of=...)` in Python and `at_as_of` in Rust for point lookups; `range(..., as_of=...)`; `range_nd(..., as_of=...)`; `reduce` and the aggregates (`min`, `max`, `avg`, `sum`, `count`) with `as_of`; the NumPy, pandas and step exports, which build on `range`; and `info(as_of=...)`, which summarises the resolved segments as of the pin. A pin resolves the whole read against the state as of that transaction time.
 
 | Lens kind | Point | Range and aggregates | Layer pin | `history()` |
 |---|---|---|---|---|
@@ -92,7 +92,7 @@ Every read path accepts an optional transaction-time pin: `at(..., as_of=...)` i
 
 Derived lenses are 1-D: a derived or materialised expression may only reference single-axis lenses, so there is no ND derived form. A derived lens queried as of a time before its creation applies its current expression to leaf data as of that time; definitions are immutable, so only the data is pinned. Materialised lenses exist only from creation onward.
 
-TTL is a live-read rule. Live reads (`at`, `at_nd` without a pin, range scans and aggregates without a pin) hide valid times before the cutoff, at every level of a derived chain. Pinned reads and `history()` ignore TTL entirely, so expired data stays queryable as of the past. TTL keys to axis 0, so it applies to ND lenses as it does to 1-D lenses.
+TTL is a live-read rule. Live reads (`at`, `at_nd` without a pin, range scans and aggregates without a pin, and live `info()`) hide valid times before the cutoff, at every level of a derived chain. Pinned reads, pinned `info()` and `history()` ignore TTL entirely, so expired data stays queryable as of the past. TTL keys to axis 0, so it applies to ND lenses as it does to 1-D lenses.
 
 ## Expressions and aggregates
 

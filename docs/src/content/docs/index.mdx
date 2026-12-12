@@ -12,7 +12,7 @@ import LayerStack from '../../components/LayerStack.astro';
 
 <h1 class="landing-hero-statement">Embeddable. Bitemporal. Immutable.</h1>
 
-<p class="landing-hero-tagline">Tau is a time-series engine you embed in Rust or Python. A derived series is an expression held as a value: write <code>temp * 1.8 + 32</code> once, derive it lazily at query time or materialise it and refresh it on write. Values are asserted over intervals of valid time and every correction is a new layer, so a query can be answered as of any past belief.</p>
+<p class="landing-hero-tagline">Tau is a time-series engine you embed in Rust or Python. A derived series is an expression held as a value: write <code>temp * 1.8 + 32</code> once, derive it lazily at query time or materialise it and refresh it on write. Values are asserted over intervals of valid time and every correction is a new layer, so a query can be answered as of any past belief, on 1-D and ND lenses alike.</p>
 
 <p class="landing-hero-actions">
   <a class="tau-button tau-button--primary" href="/quickstart/">Get started &rarr;</a>
@@ -142,7 +142,7 @@ let value = fahrenheit.at(1800)?;
 
 <CardGrid>
   <LinkCard title="Quickstart" href="/quickstart/" description="Install Tau and record a first correction. Five minutes, Python or Rust." />
-  <LinkCard title="Tutorials" href="/tutorials/" description="Three runnable notebooks, plus a step by step correction story in Python and Rust." />
+  <LinkCard title="Tutorials" href="/tutorials/" description="Four runnable notebooks, plus a step by step correction story in Python and Rust." />
   <LinkCard title="Concepts" href="/concepts/overview/" description="Intervals, layers and lenses. The data model, without the storage." />
   <LinkCard title="Distribution" href="/concepts/distribution/" description="One core WAL file, every other engine a replica. No server needed." />
   <LinkCard title="Python Reference" href="/python/" description="Every method of the tau module: reads, writes, transactions, persistence and exports." />

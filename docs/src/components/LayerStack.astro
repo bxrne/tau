@@ -1,49 +1,100 @@
 ---
 /*
- * Signature figure: the same valid-time interval written twice.
+ * Hero figure: one probe time read two ways, on two shapes of lens.
+ * Top: an ND base lens (time x instrument). One cell was restated on
+ * day 2; the day-1 belief stays underneath it. The instrument axis is
+ * fixed by the query coordinate.
+ * Bottom: a derived lens, an expression over two 1-D lenses. It stores
+ * nothing, so the same bid correction changes its live answer and
+ * leaves its pinned answer untouched.
  * Orange is the current belief. Hatched grey is the belief it replaced.
- * Hover or focus a query to light the layer that answers it.
+ * Hover or focus a query to light the cells that answer it.
  */
 ---
 
-<figure class="layer-stack">
-  <div class="layer-stack__head">
+<figure class="lens-figure">
+  <div class="lens-figure__head">
     <span class="t-valid">valid time &rarr;</span>
     <span class="t-tx">written_at &darr;</span>
   </div>
-  <div class="layer-stack__lanes">
-    <div class="layer-stack__lane">
-      <span class="layer-stack__gen t-tx">day 1</span>
-      <span class="layer-stack__bar layer-stack__bar--old">
-        px.append(0, 3600, 100.4)<em>the 09:00 bar prints</em>
+
+  <section class="panel" aria-label="ND lens read at a fixed instrument coordinate">
+    <div class="panel__head">
+      ND lens <code>px</code> <span>axes [time, instrument]</span>
+    </div>
+    <div
+      class="nd-grid"
+      role="img"
+      aria-label="Two by two grid of px cells over valid time and instrument. The AAPL cell covering 0 to 3600 was written as 100.4 on day 1 and restated as 100.0 on day 2. Other cells: AAPL 3600 to 7200 is 101.2, MSFT 0 to 3600 is 420.5, MSFT 3600 to 7200 is 422.0."
+    >
+      <span class="nd-grid__corner" aria-hidden="true"></span>
+      <span class="nd-grid__col">0 &ndash; 3600</span>
+      <span class="nd-grid__col">3600 &ndash; 7200</span>
+
+      <span class="nd-grid__row">AAPL</span>
+      <span class="cell cell--corrected">
+        <span class="cell__old">100.4 <em>day 1</em></span>
+        <span class="cell__new">100.0 <em>day 2</em></span>
+        <span class="cell__probe">probe [1800, AAPL]</span>
+      </span>
+      <span class="cell">101.2</span>
+
+      <span class="nd-grid__row">MSFT</span>
+      <span class="cell">420.5</span>
+      <span class="cell">422.0</span>
+    </div>
+    <div class="queries">
+      <span class="q q--nd-now" tabindex="0">
+        <span class="q__prompt">&tau;:</span> px.at_nd([1800, aapl]) <span class="q__arrow">&rarr;</span>
+        <b>100.0</b><span class="q__note">instrument fixed by coordinate; newest layer wins</span>
+      </span>
+      <span class="q q--nd-asof" tabindex="0">
+        <span class="q__prompt">&tau;:</span> px.at_nd([1800, aapl], as_of=day_1) <span class="q__arrow">&rarr;</span>
+        <b class="t-tx">100.4</b><span class="q__note">the same cell as believed on day 1</span>
       </span>
     </div>
-    <div class="layer-stack__lane">
-      <span class="layer-stack__gen t-tx">day 2</span>
-      <span class="layer-stack__bar layer-stack__bar--new">
-        px.append(0, 3600, 100.0)<em>the exchange restates it</em>
+  </section>
+
+  <section class="panel" aria-label="Derived lens expression over bid and ask">
+    <div class="panel__head">
+      expression <code>mid = (bid + ask) / 2</code> <span>derived lens</span>
+    </div>
+    <div class="expr-lanes">
+      <div class="expr-lane">
+        <span class="expr-lane__name">bid</span>
+        <span class="bar bar--old">99.8 <em>day 1</em></span>
+        <span class="bar bar--new">99.6 <em>day 2 restates it</em></span>
+      </div>
+      <div class="expr-lane">
+        <span class="expr-lane__name">ask</span>
+        <span class="bar bar--ask">100.2</span>
+      </div>
+      <div class="expr-lane">
+        <span class="expr-lane__name">mid</span>
+        <span class="bar bar--derived">(99.6 + 100.2) / 2 = <b>99.9</b> now <span class="t-tx">&middot;</span> <b class="t-tx">100.0</b> as of day 1</span>
+      </div>
+    </div>
+    <div class="queries">
+      <span class="q q--mid-now" tabindex="0">
+        <span class="q__prompt">&tau;:</span> mid[1800] <span class="q__arrow">&rarr;</span>
+        <b>99.9</b><span class="q__note">the expression over corrected leaves</span>
+      </span>
+      <span class="q q--mid-asof" tabindex="0">
+        <span class="q__prompt">&tau;:</span> mid.at(1800, as_of=day_1) <span class="q__arrow">&rarr;</span>
+        <b class="t-tx">100.0</b><span class="q__note">the expression over day-1 leaves; definitions never change</span>
       </span>
     </div>
-    <span class="layer-stack__probe" aria-hidden="true"><i>t&nbsp;=&nbsp;1800</i></span>
-  </div>
-  <div class="layer-stack__queries">
-    <span class="q q--now" tabindex="0">
-      <span class="q__prompt">&tau;:</span> px[1800] <span class="q__arrow">&rarr;</span>
-      <b>100.0</b><span class="q__note">today's truth; newest layer wins</span>
-    </span>
-    <span class="q q--asof" tabindex="0">
-      <span class="q__prompt">&tau;:</span> px.at(1800, as_of=day_1) <span class="q__arrow">&rarr;</span>
-      <b class="t-tx">100.4</b><span class="q__note">what you actually traded on</span>
-    </span>
-  </div>
+  </section>
+
   <figcaption>
-    The same question has two answers, depending on which clock you ask. The
-    restated value stacks on top. The original is still there underneath.
+    One probe time, two clocks. An ND cell read at a fixed instrument, and an
+    expression evaluated over its leaves, each answer live or as of any past
+    write. Corrections stack as new layers; nothing underneath is edited.
   </figcaption>
 </figure>
 
 <style>
-  .layer-stack {
+  .lens-figure {
     --valid: #ff7a1a;
     --valid-alpha: rgba(255, 122, 26, 0.14);
     --tx: #9a9a9a;
@@ -55,7 +106,7 @@
     padding: 1.1rem 1.2rem 1.2rem;
   }
 
-  :global([data-theme='light']) .layer-stack {
+  :global([data-theme='light']) .lens-figure {
     --valid: #e85d00;
     --valid-alpha: rgba(232, 93, 0, 0.1);
     --tx: #555555;
@@ -66,7 +117,7 @@
   .t-valid { color: var(--valid); }
   .t-tx { color: var(--tx); }
 
-  .layer-stack__head {
+  .lens-figure__head {
     display: flex;
     justify-content: space-between;
     font-size: 0.8rem;
@@ -74,44 +125,139 @@
     margin-bottom: 0.9rem;
   }
 
-  .layer-stack__lanes {
-    position: relative;
-    display: grid;
-    gap: 10px;
+  .panel + .panel {
+    margin-top: 1.3rem;
+    padding-top: 1.1rem;
+    border-top: 1px solid var(--sl-color-hairline-light);
   }
 
-  .layer-stack__lane {
-    display: grid;
-    grid-template-columns: 3.5rem 1fr;
-    align-items: stretch;
-    gap: 10px;
-  }
-
-  .layer-stack__gen {
+  .panel__head {
     font-size: 0.8rem;
+    letter-spacing: 0.08em;
+    margin-bottom: 0.7rem;
+    color: var(--sl-color-gray-2);
+  }
+
+  .panel__head code {
+    color: var(--valid);
+    font-size: 0.9rem;
+  }
+
+  /* ND grid */
+
+  .nd-grid {
+    display: grid;
+    grid-template-columns: 3.2rem 1fr 1fr;
+    gap: 8px;
+    align-items: stretch;
+  }
+
+  .nd-grid__col {
+    font-size: 0.72rem;
+    letter-spacing: 0.06em;
+    color: var(--sl-color-gray-2);
+    text-align: center;
+    align-self: end;
+  }
+
+  .nd-grid__row {
+    font-size: 0.8rem;
+    letter-spacing: 0.08em;
+    color: var(--sl-color-gray-2);
     align-self: center;
     text-align: right;
   }
 
-  .layer-stack__bar {
+  .cell {
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: 2px;
+    padding: 0.5rem 0.7rem;
+    font-family: var(--sl-font-mono);
+    font-size: 0.92rem;
+    border: 1px solid var(--sl-color-hairline-light);
+    transition: box-shadow 0.15s ease, opacity 0.15s ease, border-color 0.15s ease;
+  }
+
+  .cell em {
+    font-family: var(--sl-font);
+    font-style: normal;
+    font-size: 0.72rem;
+    color: var(--sl-color-gray-2);
+    white-space: nowrap;
+  }
+
+  .cell__old {
+    color: var(--tx);
+    background: repeating-linear-gradient(
+      45deg,
+      transparent 0,
+      transparent 6px,
+      var(--tx-alpha) 6px,
+      var(--tx-alpha) 7px
+    );
+    border: 1px dashed var(--tx);
+    padding: 0.15rem 0.45rem;
+    transition: opacity 0.15s ease, box-shadow 0.15s ease;
+  }
+
+  .cell__new {
+    color: var(--valid);
+    background: var(--valid-alpha);
+    border: 2px solid var(--valid);
+    font-weight: 700;
+    padding: 0.2rem 0.45rem;
+    transition: box-shadow 0.15s ease, opacity 0.15s ease;
+  }
+
+  .cell__probe {
+    font-family: var(--sl-font);
+    font-size: 0.72rem;
+    letter-spacing: 0.04em;
+    color: var(--valid);
+  }
+
+  /* Expression lanes */
+
+  .expr-lanes {
+    display: grid;
+    gap: 8px;
+  }
+
+  .expr-lane {
+    display: grid;
+    grid-template-columns: 3.2rem 1fr 1fr;
+    gap: 8px;
+    align-items: stretch;
+  }
+
+  .expr-lane__name {
+    font-size: 0.8rem;
+    letter-spacing: 0.08em;
+    color: var(--sl-color-gray-2);
+    align-self: center;
+    text-align: right;
+  }
+
+  .bar {
     display: block;
-    padding: 0.55rem 0.8rem;
+    padding: 0.45rem 0.7rem;
     font-size: 0.9rem;
     font-family: var(--sl-font-mono);
     border: 1px solid var(--sl-color-hairline-light);
-    transition: border-color 0.15s ease, box-shadow 0.15s ease, opacity 0.15s ease;
+    transition: box-shadow 0.15s ease, opacity 0.15s ease, border-color 0.15s ease;
   }
 
-  .layer-stack__bar em {
-    display: block;
+  .bar em {
     font-family: var(--sl-font);
     font-style: normal;
-    font-size: 0.78rem;
+    font-size: 0.74rem;
     color: var(--sl-color-gray-2);
-    margin-top: 2px;
+    white-space: nowrap;
   }
 
-  .layer-stack__bar--old {
+  .bar--old {
     color: var(--tx);
     background: repeating-linear-gradient(
       45deg,
@@ -123,36 +269,31 @@
     border: 1px dashed var(--tx);
   }
 
-  .layer-stack__bar--new {
+  .bar--new {
     color: var(--valid);
     background: var(--valid-alpha);
     border: 2px solid var(--valid);
     font-weight: 700;
   }
 
-  .layer-stack__probe {
-    position: absolute;
-    top: -6px;
-    bottom: -6px;
-    left: calc(3.5rem + 10px + 46%);
-    border-left: 2px dashed var(--valid);
-    pointer-events: none;
+  .bar--ask {
+    grid-column: 2 / 4;
   }
 
-  .layer-stack__probe i {
-    position: absolute;
-    top: -1.1rem;
-    left: 6px;
-    font-style: normal;
-    font-size: 0.72rem;
-    color: var(--sl-color-gray-2);
-    white-space: nowrap;
+  .bar--derived {
+    grid-column: 2 / 4;
+    border: 1px dashed var(--valid);
+    font-weight: 400;
   }
 
-  .layer-stack__queries {
+  .bar--derived b { font-weight: 700; }
+
+  /* Queries */
+
+  .queries {
     display: grid;
     gap: 6px;
-    margin-top: 1.2rem;
+    margin-top: 1rem;
     padding-top: 0.9rem;
     border-top: 1px solid var(--sl-color-hairline-light);
     font-size: 0.9rem;
@@ -179,31 +320,65 @@
     margin: 1px 0 0 1.4rem;
   }
 
-  .q--now b { color: var(--valid); font-weight: 600; }
-  .q--asof b { font-weight: 600; }
-  .q--now:hover, .q--now:focus-visible { background: var(--valid-alpha); }
-  .q--asof:hover, .q--asof:focus-visible { background: var(--tx-alpha); }
+  .q b { font-weight: 600; }
+  .q--nd-now b, .q--mid-now b { color: var(--valid); }
+  .q--nd-now:hover, .q--nd-now:focus-visible,
+  .q--mid-now:hover, .q--mid-now:focus-visible { background: var(--valid-alpha); }
+  .q--nd-asof:hover, .q--nd-asof:focus-visible,
+  .q--mid-asof:hover, .q--mid-asof:focus-visible { background: var(--tx-alpha); }
 
-  .layer-stack:has(.q--now:hover) .layer-stack__bar--new,
-  .layer-stack:has(.q--now:focus-visible) .layer-stack__bar--new {
+  .lens-figure:has(.q--nd-now:hover) .cell__new,
+  .lens-figure:has(.q--nd-now:focus-visible) .cell__new {
     box-shadow: 0 0 0 2px var(--valid);
   }
 
-  .layer-stack:has(.q--asof:hover) .layer-stack__bar--old,
-  .layer-stack:has(.q--asof:focus-visible) .layer-stack__bar--old {
-    border-color: var(--tx);
+  .lens-figure:has(.q--nd-asof:hover) .cell__old,
+  .lens-figure:has(.q--nd-asof:focus-visible) .cell__old {
     box-shadow: 0 0 0 2px var(--tx);
-    opacity: 1;
   }
 
-  .layer-stack:has(.q--asof:hover) .layer-stack__bar--new,
-  .layer-stack:has(.q--asof:focus-visible) .layer-stack__bar--new {
+  .lens-figure:has(.q--nd-asof:hover) .cell__new,
+  .lens-figure:has(.q--nd-asof:focus-visible) .cell__new {
     opacity: 0.45;
   }
 
-  .layer-stack figcaption {
-    margin-top: 0.9rem;
+  .lens-figure:has(.q--mid-now:hover) .bar--new,
+  .lens-figure:has(.q--mid-now:focus-visible) .bar--new {
+    box-shadow: 0 0 0 2px var(--valid);
+  }
+
+  .lens-figure:has(.q--mid-now:hover) .bar--derived,
+  .lens-figure:has(.q--mid-now:focus-visible) .bar--derived {
+    box-shadow: 0 0 0 2px var(--valid);
+  }
+
+  .lens-figure:has(.q--mid-asof:hover) .bar--old,
+  .lens-figure:has(.q--mid-asof:focus-visible) .bar--old {
+    box-shadow: 0 0 0 2px var(--tx);
+  }
+
+  .lens-figure:has(.q--mid-asof:hover) .bar--derived,
+  .lens-figure:has(.q--mid-asof:focus-visible) .bar--derived {
+    box-shadow: 0 0 0 2px var(--tx);
+  }
+
+  .lens-figure:has(.q--mid-asof:hover) .bar--new,
+  .lens-figure:has(.q--mid-asof:focus-visible) .bar--new {
+    opacity: 0.45;
+  }
+
+  .lens-figure figcaption {
+    margin-top: 1.1rem;
+    padding-top: 0.9rem;
+    border-top: 1px solid var(--sl-color-hairline-light);
     font-size: 0.9rem;
     color: var(--sl-color-gray-2);
+  }
+
+  @media (max-width: 560px) {
+    .nd-grid { grid-template-columns: 2.6rem 1fr 1fr; }
+    .expr-lane { grid-template-columns: 2.6rem 1fr 1fr; }
+    .cell, .bar { font-size: 0.8rem; padding: 0.4rem 0.5rem; }
+    .bar em, .cell em { display: block; }
   }
 </style>
