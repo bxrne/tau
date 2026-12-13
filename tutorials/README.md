@@ -28,19 +28,6 @@ the notebooks keep the old binary:
 uv sync --project tutorials --reinstall-package taudb
 ```
 
-### VS Code
-
-Open the repository root. `.vscode/settings.json` there sets the Python
-interpreter to `tutorials/.venv/bin/python`, and `.vscode/extensions.json`
-recommends the Python and Jupyter extensions. Open a notebook in
-`tutorials/` and select the `.venv` kernel from the kernel picker (top
-right of the notebook editor); VS Code offers it because it is the
-workspace interpreter, and `ipykernel` is a dependency of this project.
-Running cells then uses `tutorials/.venv` with no further setup.
-
-Opening `tutorials/` as the workspace folder works too; the same settings
-live in `tutorials/.vscode/`.
-
 ### Command line
 
 Open the notebooks with JupyterLab:

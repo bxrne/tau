@@ -1,0 +1,56 @@
+---
+import skillText from "../../../SKILL.md?raw";
+---
+
+<button
+  type="button"
+  class="tau-button tau-button--primary copy-skill-button"
+  data-copy-skill
+  title="Copy the Tau setup skill, then paste it into your coding agent"
+>
+  Set me up
+</button><span class="copy-skill-status" role="status" aria-live="polite"></span>
+
+<script define:vars={{ skillText }}>
+  const button = document.querySelector("[data-copy-skill]");
+  const status = button?.nextElementSibling;
+  const originalLabel = button?.textContent?.trim();
+
+  async function copySkill() {
+    try {
+      await navigator.clipboard.writeText(skillText);
+      return true;
+    } catch {
+      const area = document.createElement("textarea");
+      area.value = skillText;
+      area.setAttribute("readonly", "");
+      area.style.position = "fixed";
+      area.style.opacity = "0";
+      document.body.appendChild(area);
+      area.select();
+      let ok = false;
+      try {
+        ok = document.execCommand("copy");
+      } catch {
+        ok = false;
+      }
+      document.body.removeChild(area);
+      return ok;
+    }
+  }
+
+  button?.addEventListener("click", async () => {
+    if (!button || !status) return;
+    const ok = await copySkill();
+    if (ok) {
+      button.textContent = "Copied";
+      status.textContent = "Paste it into your coding agent to set up Tau.";
+      window.setTimeout(() => {
+        if (originalLabel) button.textContent = originalLabel;
+        status.textContent = "";
+      }, 4000);
+    } else {
+      status.textContent = "Copy failed. Open SKILL.md on GitHub and copy it manually.";
+    }
+  });
+</script>

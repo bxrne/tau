@@ -353,7 +353,8 @@ html:has(.landing-hero-statement) main .content-panel:first-of-type {
   margin-bottom: 2rem;
 }
 
-.sl-markdown-content a.tau-button {
+.sl-markdown-content a.tau-button,
+.sl-markdown-content button.tau-button {
   display: inline-block;
   padding: 0.8rem 1.4rem;
   border: 1px solid var(--sl-color-text);
@@ -365,20 +366,39 @@ html:has(.landing-hero-statement) main .content-panel:first-of-type {
   text-decoration: none;
 }
 
-.sl-markdown-content a.tau-button--primary {
+.sl-markdown-content a.tau-button--primary,
+.sl-markdown-content button.tau-button--primary {
   background: var(--sl-color-accent);
   border-color: var(--sl-color-accent);
   color: #000000;
 }
 
-.sl-markdown-content a.tau-button:hover {
+.sl-markdown-content a.tau-button:hover,
+.sl-markdown-content button.tau-button:hover {
   background: var(--sl-color-accent);
   border-color: var(--sl-color-accent);
   color: #000000;
 }
 
-.sl-markdown-content a.tau-button--primary:hover {
+.sl-markdown-content a.tau-button--primary:hover,
+.sl-markdown-content button.tau-button--primary:hover {
   background: var(--sl-color-text);
   border-color: var(--sl-color-text);
   color: var(--sl-color-bg);
+}
+
+.sl-markdown-content button.tau-button {
+  font-family: inherit;
+  background: none;
+  cursor: pointer;
+}
+
+.sl-markdown-content button.tau-button--primary {
+  background: var(--sl-color-accent);
+}
+
+.copy-skill-status {
+  align-self: center;
+  font-size: 0.85rem;
+  color: var(--sl-color-gray-2);
 }
