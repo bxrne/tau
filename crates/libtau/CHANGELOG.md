@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.3.1](https://github.com/bxrne/tau/compare/libtau-v1.3.0...libtau-v1.3.1) (2026-12-13)
+
+
+### Performance Improvements
+
+* **store:** optimize scan_layers for empty fixed layers and no as_of ([6d5d79b](https://github.com/bxrne/tau/commit/6d5d79bcf5433ca12f0112f4f021bdb54733c838))
+* **store:** optimize segment emission and add overlapping span function ([d074f00](https://github.com/bxrne/tau/commit/d074f0027baece2ac159bb66bc6ac977cd383501))
+
 ## [1.3.0](https://github.com/bxrne/tau/compare/libtau-v1.2.0...libtau-v1.3.0) (2026-12-12)
 
 
