@@ -57,9 +57,16 @@ fn maybe_emit_segment<V>(
             let v = tau.value.clone();
             match merged.last_mut() {
                 Some(last) if last.end() == c && last.value == v => {
-                    // Extend the previous segment to `t` by replacing it; coords
-                    // are shared behind an `Arc`, so `end` cannot be set in place.
-                    *last = Tau::new(last.start(), t, v);
+                    // The segment was built in this sweep, so its interval is
+                    // uniquely owned. Move the end forward instead of allocating
+                    // another one-element `Arc`.
+                    if let Some(bound) = std::sync::Arc::get_mut(&mut last.coords)
+                        .and_then(|coords| coords.first_mut())
+                    {
+                        bound.hi = t;
+                    } else {
+                        *last = Tau::new(last.start(), t, v);
+                    }
                 }
                 _ => merged.push(Tau::new(c, t, v)),
             }
@@ -325,6 +332,21 @@ where
     *layers = result;
 }
 
+/// Index range of taus that overlap `[range_start, range_end)`.
+///
+/// Taus are sorted by start. `end` is not monotone, so the upper bound is
+/// "start still inside the query" and a tau that starts earlier but ends
+/// inside the window is included by the lower bound on `end`.
+fn overlapping_span<V>(
+    taus: &[Tau<V>],
+    range_start: Timestamp,
+    range_end: Timestamp,
+) -> (usize, usize) {
+    let lo = taus.partition_point(|t| t.end() <= range_start);
+    let hi = taus.partition_point(|t| t.start() < range_end);
+    (lo, hi)
+}
+
 /// Build sweep-line events restricted to the half-open interval `[range_start, range_end)`.
 ///
 /// Each tau is clamped to the query range so the sweep produces output
@@ -335,14 +357,21 @@ fn build_sweep_events_in_range<V>(
     range_start: Timestamp,
     range_end: Timestamp,
 ) -> Vec<Event> {
-    let mut events = Vec::new();
+    let mut event_count = 0usize;
+    for layer in layers {
+        if layer.max_end <= range_start || layer.min_start >= range_end {
+            continue;
+        }
+        let (lo, hi) = overlapping_span(&layer.taus, range_start, range_end);
+        event_count = event_count.saturating_add(hi.saturating_sub(lo));
+    }
+    let mut events = Vec::with_capacity(event_count.saturating_mul(2));
     for (layer_idx, layer) in layers.iter().enumerate() {
         if layer.max_end <= range_start || layer.min_start >= range_end {
             continue;
         }
         let taus = &layer.taus;
-        let lo = taus.partition_point(|t| t.end() <= range_start);
-        let hi = taus.partition_point(|t| t.start() < range_end);
+        let (lo, hi) = overlapping_span(taus, range_start, range_end);
         for tau_idx in lo..hi {
             let Some(tau) = taus.get(tau_idx) else {
                 continue;
